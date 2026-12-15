@@ -66,26 +66,35 @@ def _job_payload(job_id=100):
 
 @pytest.mark.asyncio
 async def test_auto_resolve_project_update(make_client, json_response):
-    requested = []
-
     def handler(request):
-        requested.append(str(request.url))
-        if request.url.path == "/api/v2/unified_jobs/385683/":
-            return json_response(_project_update_payload())
-        if request.url.path == "/api/v2/project_updates/385683/":
-            return json_response(_project_update_payload())
-        return httpx.Response(404, json={"detail": "Not found"})
+        assert request.method == "GET"
+        assert request.url.path == "/api/v2/unified_jobs/"
+        assert request.url.params["id"] == "385683"
+        return json_response(
+            {
+                "count": 1,
+                "next": None,
+                "previous": None,
+                "results": [
+                    {
+                        **_project_update_payload(),
+                        "url": "/api/v2/project_updates/385683/",
+                        "related": {"stdout": "/api/v2/project_updates/385683/stdout/"},
+                        "summary_fields": {
+                            "project": {"id": 12, "name": "Example SCM"}
+                        },
+                        "started": "2026-01-01T00:00:00Z",
+                    }
+                ],
+            }
+        )
 
-    client = make_client(handler)
-    job = await client.get_job(385683)
+    async with make_client(handler) as client:
+        job = await client.get_job(385683)
     assert job.id == 385683
     assert job.resource_type == JobResourceType.PROJECT_UPDATE
     assert job.status == JobStatus.SUCCESSFUL
-    # Unified resolver called first, then the explicit endpoint.
-    assert any("/api/v2/unified_jobs/385683/" in url for url in requested)
-    assert any("/api/v2/project_updates/385683/" in url for url in requested)
-    assert not any("/api/v2/jobs/385683/" in url for url in requested)
-    await client.client.aclose()
+    assert job.project == 12
 
 
 @pytest.mark.asyncio
@@ -137,8 +146,7 @@ async def test_get_job_by_explicit_resource_type(
     make_client, json_response, resource_type, payload, expected_type
 ):
     def handler(request):
-        if request.url.path == f"/api/v2/unified_jobs/{payload['id']}/":
-            return json_response({**payload, "type": resource_type.value})
+        assert request.url.path != "/api/v2/unified_jobs/"
         if request.url.path.endswith(f"/{payload['id']}/"):
             return json_response({**payload, "type": resource_type.value})
         return httpx.Response(404, json={"detail": "Not found"})
@@ -155,7 +163,7 @@ async def test_auto_resolve_falls_back_to_regular_jobs_on_unified_404(
     make_client, json_response
 ):
     def handler(request):
-        if request.url.path == "/api/v2/unified_jobs/100/":
+        if request.url.path == "/api/v2/unified_jobs/":
             return httpx.Response(404, json={"detail": "Not found"})
         if request.url.path == "/api/v2/jobs/100/":
             return json_response(_job_payload())
@@ -170,7 +178,7 @@ async def test_auto_resolve_falls_back_to_regular_jobs_on_unified_404(
 @pytest.mark.asyncio
 async def test_auto_resolve_permission_denied_is_not_missing_resource(make_client):
     def handler(request):
-        if request.url.path == "/api/v2/unified_jobs/100/":
+        if request.url.path == "/api/v2/unified_jobs/":
             return httpx.Response(403, json={"detail": "Permission denied"})
         return httpx.Response(404, json={"detail": "Not found"})
 
@@ -183,7 +191,7 @@ async def test_auto_resolve_permission_denied_is_not_missing_resource(make_clien
 @pytest.mark.asyncio
 async def test_auto_resolve_authentication_failure_is_not_missing_resource(make_client):
     def handler(request):
-        if request.url.path == "/api/v2/unified_jobs/100/":
+        if request.url.path == "/api/v2/unified_jobs/":
             return httpx.Response(401, json={"detail": "Authentication failed"})
         return httpx.Response(404, json={"detail": "Not found"})
 
@@ -409,40 +417,78 @@ async def test_events_inventory_update_uses_events_endpoint(make_client, json_re
 
 @pytest.mark.asyncio
 async def test_events_workflow_job_uses_workflow_nodes(make_client, json_response):
-    seen = []
-
     def handler(request):
-        seen.append(request.url.path)
-        if request.url.path == "/api/v2/workflow_jobs/77/workflow_nodes/":
+        assert request.url.host == "awx.example.test"
+        path = request.url.path
+        if path == "/api/v2/workflow_jobs/77/workflow_nodes/":
+            if request.url.params["page"] == "1":
+                return json_response(
+                    {
+                        "count": 2,
+                        "next": "https://ignored.example/nodes",
+                        "results": [
+                            {
+                                "id": 1,
+                                "job": 88,
+                                "summary_fields": {
+                                    "job": {"id": 88, "status": "failed"}
+                                },
+                            },
+                        ],
+                    }
+                )
+            return json_response(
+                {"count": 2, "next": None, "results": [{"id": 2, "job": None}]}
+            )
+        if path == "/api/v2/unified_jobs/":
+            assert request.url.params["id"] == "88"
+            return json_response(
+                {"count": 1, "next": None, "results": [_workflow_job_payload(88)]}
+            )
+        if path == "/api/v2/workflow_jobs/88/workflow_nodes/":
             return json_response(
                 {
+                    "count": 3,
+                    "next": None,
                     "results": [
+                        {"id": 3, "job": 77},
                         {
-                            "id": 1,
+                            "id": 4,
                             "job": 100,
-                            "status": "successful",
-                            "summary_fields": {
-                                "job": {
-                                    "id": 100,
-                                    "status": "successful",
-                                    "type": "job",
-                                }
-                            },
-                        }
-                    ]
+                            "summary_fields": {"job": {"type": "job"}},
+                        },
+                        {
+                            "id": 5,
+                            "job": 101,
+                            "summary_fields": {"job": {"type": "job"}},
+                        },
+                    ],
                 }
             )
-        if request.url.path == "/api/v2/workflow_jobs/77/workflow_events/":
+        if path == "/api/v2/jobs/100/":
+            return json_response(_job_payload())
+        if path == "/api/v2/jobs/100/job_events/":
             return json_response(
-                {"results": [{"id": 9, "event": "workflow_node_success"}]}
+                {
+                    "count": 2,
+                    "next": None,
+                    "results": [
+                        {"id": 9, "event": "runner_on_ok"},
+                        {"id": 10, "event": "runner_on_ok"},
+                    ],
+                }
             )
-        return httpx.Response(404, json={"detail": "Not found"})
+        if path == "/api/v2/jobs/101/":
+            return json_response({"detail": "forbidden"}, status=403)
+        pytest.fail(f"Unexpected route: {path}")
 
-    client = make_client(handler)
-    events = await client.get_job_events(77, resource_type="workflow_job")
-    assert any(path.endswith("/workflow_events/") for path in seen)
-    assert events and events[0].event == "workflow_node_success"
-    await client.client.aclose()
+    async with make_client(handler) as client:
+        events = await client.get_job_events(
+            77, page=2, page_size=1, resource_type="workflow_job"
+        )
+    assert [(event.id, event.job_id) for event in events] == [(10, 100)]
+    assert any("cycle" in warning for warning in events.warnings)
+    assert any("101" in warning and "partial" in warning for warning in events.warnings)
 
 
 @pytest.mark.asyncio
@@ -457,3 +503,75 @@ async def test_native_basic_auth_header(make_client):
     await client.list_jobs()
     assert captured["authorization"].startswith("Basic ")
     await client.client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "results,count,expected",
+    [
+        ([], 0, JobNotFoundError),
+        ([_job_payload(8)], 1, AWXClientError),
+        ([_job_payload(7), _job_payload(7)], 2, AWXClientError),
+        ([{**_job_payload(7), "type": "workflow_approval"}], 1, AWXClientError),
+        ([{**_job_payload(7), "status": "unknown"}], 1, AWXClientError),
+        ([{**_job_payload(7), "type": None}], 1, AWXClientError),
+    ],
+)
+async def test_discovery_rejects_invalid_matches_without_fallback(
+    make_client, results, count, expected
+):
+    def handler(request):
+        assert request.url.path == "/api/v2/unified_jobs/"
+        return httpx.Response(
+            200, json={"count": count, "next": None, "results": results}
+        )
+
+    async with make_client(handler) as client:
+        with pytest.raises(expected):
+            await client.get_job(7)
+
+
+@pytest.mark.asyncio
+async def test_system_job_stdout_and_events_use_official_routes(make_client):
+    def handler(request):
+        if request.url.path == "/api/v2/system_jobs/9/":
+            return httpx.Response(
+                200,
+                json={"id": 9, "type": "system_job", "result_stdout": "first\nlast\n"},
+            )
+        assert request.url.path == "/api/v2/system_jobs/9/events/"
+        return httpx.Response(
+            200,
+            json={
+                "count": 1,
+                "next": None,
+                "results": [
+                    {
+                        "id": 99,
+                        "system_job": 9,
+                        "event": "verbose",
+                        "stdout": "last",
+                        "event_data": None,
+                    },
+                ],
+            },
+        )
+
+    async with make_client(handler) as client:
+        assert (
+            await client.get_job_stdout(9, tail_lines=1, resource_type="system_job")
+            == "last"
+        )
+        events = await client.get_job_events(9, resource_type="system_job")
+    assert events[0].job_id == 9
+    assert events[0].stdout == "last"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs", [{"all_types": True}, {"resource_type": "project_update"}]
+)
+async def test_job_template_filter_cannot_be_silently_discarded(make_client, kwargs):
+    async with make_client(lambda _: pytest.fail("Unexpected request")) as client:
+        with pytest.raises(AWXClientError, match="requires a playbook"):
+            await client.list_jobs(job_template_id=1, **kwargs)

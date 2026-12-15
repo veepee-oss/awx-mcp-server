@@ -128,3 +128,27 @@ async def test_workflow_diagnostic_no_failed_children():
     assert analysis.failed_children == []
     assert analysis.category == FailureCategory.UNKNOWN
     assert analysis.suggested_fixes
+
+
+@pytest.mark.asyncio
+async def test_failed_child_keeps_scm_evidence_when_events_are_missing():
+    from awx_mcp_server.domain import JobNotFoundError
+
+    class NoEventsClient(FakeClient):
+        async def get_job_events(self, *args, **kwargs):
+            raise JobNotFoundError("Events unavailable")
+
+    nodes = [WorkflowNode(id=1, job_id=11, status=JobStatus.FAILED)]
+    child = Job(
+        id=11,
+        name="SCM",
+        status=JobStatus.FAILED,
+        resource_type=JobResourceType.PROJECT_UPDATE,
+    )
+    client = NoEventsClient(
+        nodes, {11: child}, stdout="fatal: could not read from remote repository"
+    )
+    summary = await diagnose_workflow_job(client, 1)
+    assert summary.category == FailureCategory.SCM_SYNC_FAILURE
+    assert summary.failed_children[0].resource_type == JobResourceType.PROJECT_UPDATE
+    assert any("events unavailable" in evidence for evidence in summary.evidence)

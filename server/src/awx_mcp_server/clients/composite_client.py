@@ -102,12 +102,7 @@ class CompositeAWXClient(AWXClient):
         return await self.rest_client.get_project(project_id)
 
     async def update_project(self, project_id: int, wait: bool = True) -> dict[str, Any]:
-        """Update project - prefer CLI."""
-        if self.prefer_cli:
-            try:
-                return await self.cli_client.update_project(project_id, wait)
-            except Exception:
-                pass
+        """Submit one update and poll its ID using REST."""
         return await self.rest_client.update_project(project_id, wait)
 
     async def list_inventories(
@@ -129,25 +124,14 @@ class CompositeAWXClient(AWXClient):
         tags: Optional[list[str]] = None,
         skip_tags: Optional[list[str]] = None,
     ) -> Job:
-        """Launch job - prefer CLI."""
-        if self.prefer_cli:
-            try:
-                return await self.cli_client.launch_job(
-                    template_id, extra_vars, limit, tags, skip_tags
-                )
-            except Exception:
-                pass
-        return await self.rest_client.launch_job(template_id, extra_vars, limit, tags, skip_tags)
+        """Submit a launch through exactly one backend."""
+        backend = self.cli_client if self.prefer_cli else self.rest_client
+        return await backend.launch_job(template_id, extra_vars, limit, tags, skip_tags)
 
     async def get_job(
         self, job_id: int, resource_type: Optional[JobResourceType | str] = None
     ) -> Job:
-        """Get unified job - prefer CLI for regular jobs, REST otherwise."""
-        if self.prefer_cli and resource_type in (None, JobResourceType.JOB, "job"):
-            try:
-                return await self.cli_client.get_job(job_id)
-            except Exception:
-                pass
+        """Use the authoritative resolver including when CLI is preferred."""
         return await self.rest_client.get_job(job_id, resource_type=resource_type)
 
     async def list_jobs(
@@ -160,18 +144,7 @@ class CompositeAWXClient(AWXClient):
         resource_type: Optional[JobResourceType | str] = None,
         all_types: bool = False,
     ) -> list[Job]:
-        """List jobs - prefer CLI for the default playbook job listing."""
-        if (
-            self.prefer_cli
-            and resource_type is None
-            and not all_types
-            and job_template_id is None
-            and created_after is None
-        ):
-            try:
-                return await self.cli_client.list_jobs(status, created_after, page, page_size)
-            except Exception:
-                pass
+        """List jobs through the shared REST implementation."""
         return await self.rest_client.list_jobs(
             status=status,
             created_after=created_after,
@@ -183,13 +156,9 @@ class CompositeAWXClient(AWXClient):
         )
 
     async def cancel_job(self, job_id: int) -> dict[str, Any]:
-        """Cancel job - prefer CLI."""
-        if self.prefer_cli:
-            try:
-                return await self.cli_client.cancel_job(job_id)
-            except Exception:
-                pass
-        return await self.rest_client.cancel_job(job_id)
+        """Submit a cancellation through exactly one backend."""
+        backend = self.cli_client if self.prefer_cli else self.rest_client
+        return await backend.cancel_job(job_id)
 
     async def get_job_stdout(
         self,

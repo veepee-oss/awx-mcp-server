@@ -1,16 +1,11 @@
-"""Bounded workflow job diagnostics.
+"""Bounded diagnostics for AWX workflow graphs."""
 
-Collects workflow nodes and failed child jobs of a workflow job using the
-explicit endpoints from :mod:`awx_mcp_server.clients.job_resolver`.
-Traversal is bounded by a maximum number of nodes and children.
-"""
+from collections.abc import AsyncIterator
 
-from __future__ import annotations
-
-from typing import Any
-
+from awx_mcp_server.clients.base import AWXClient
 from awx_mcp_server.domain import (
-    AWXMCPError,
+    AWXAuthenticationError,
+    AWXClientError,
     FailureAnalysis,
     FailureCategory,
     Job,
@@ -23,165 +18,193 @@ from awx_mcp_server.utils.parsing import analyze_job_failure
 
 DEFAULT_MAX_WORKFLOW_NODES = 50
 DEFAULT_MAX_FAILED_CHILDREN = 20
-FAILURE_STATUSES = {
-    JobStatus.FAILED,
-    JobStatus.ERROR,
-    JobStatus.CANCELED,
-}
-
-
-def _node_status(node: WorkflowNode) -> JobStatus | None:
-    return node.status
+FAILURE_STATUSES = {JobStatus.FAILED, JobStatus.ERROR, JobStatus.CANCELED}
 
 
 async def collect_workflow_nodes(
-    client: Any,
-    workflow_job_id: int,
-    max_nodes: int = DEFAULT_MAX_WORKFLOW_NODES,
+    client: AWXClient, workflow_job_id: int, max_nodes: int = DEFAULT_MAX_WORKFLOW_NODES
 ) -> list[WorkflowNode]:
-    """Return workflow nodes bounded to ``max_nodes``.
-
-    Falls back to an empty list when the client cannot expose nodes.
-    """
-    getter = getattr(client, "get_job_workflow_nodes", None)
-    if getter is None:
-        return []
-    nodes = await getter(workflow_job_id)
-    return list(nodes or [])[:max_nodes]
+    """Return a bounded workflow node sample."""
+    return (await client.get_job_workflow_nodes(workflow_job_id))[:max_nodes]
 
 
-def _child_resource_type(node: WorkflowNode) -> JobResourceType | None:
-    if node.resource_type is not None:
-        return node.resource_type
-    summary = node.summary_fields or {}
-    job_info = summary.get("job") or {}
-    raw = job_info.get("type")
-    if isinstance(raw, str):
+async def walk_workflow(
+    client: AWXClient,
+    workflow_job_id: int,
+    warnings: list[str],
+    max_nodes: int = DEFAULT_MAX_WORKFLOW_NODES,
+    *,
+    failed_only: bool = False,
+) -> AsyncIterator[tuple[WorkflowNode, Job]]:
+    """Yield visible children, enforcing a shared node budget and a depth limit."""
+    seen = {workflow_job_id}
+    inspected = 0
+
+    async def visit(
+        parent_id: int, ancestors: frozenset[int]
+    ) -> AsyncIterator[tuple[WorkflowNode, Job]]:
+        nonlocal inspected
         try:
-            return JobResourceType(raw)
-        except ValueError:
-            return None
-    return None
+            nodes = await client.get_job_workflow_nodes(parent_id)
+        except AWXAuthenticationError:
+            raise
+        except AWXClientError:
+            warnings.append(
+                f"Workflow {parent_id} nodes unavailable; results are partial."
+            )
+            return
+        warnings.extend(getattr(nodes, "warnings", ()))
+        for node in nodes:
+            if inspected >= max_nodes:
+                warnings.append(
+                    f"Workflow traversal bounded at {max_nodes} nodes; results are partial."
+                )
+                return
+            inspected += 1
+            child_id = node.job_id
+            if child_id is None:
+                continue
+            if child_id in ancestors:
+                warnings.append(
+                    f"Workflow cycle at job {child_id}; results are partial."
+                )
+                continue
+            if child_id in seen or (
+                failed_only and node.status not in FAILURE_STATUSES | {None}
+            ):
+                continue
+            seen.add(child_id)
+            try:
+                child = await client.get_job(child_id, resource_type=node.resource_type)
+            except AWXAuthenticationError:
+                raise
+            except AWXClientError:
+                warnings.append(
+                    f"Child job {child_id} metadata unavailable; results are partial."
+                )
+                continue
+            if (
+                failed_only
+                and child.status not in FAILURE_STATUSES
+                and not child.failed
+            ):
+                continue
+            yield node, child
+            if child.resource_type == JobResourceType.WORKFLOW_JOB:
+                if len(ancestors) >= 5 or inspected >= max_nodes:
+                    warnings.append(
+                        "Workflow nesting or node limit reached; results are partial."
+                    )
+                    continue
+                async for entry in visit(child_id, ancestors | {child_id}):
+                    yield entry
+
+    async for entry in visit(workflow_job_id, frozenset({workflow_job_id})):
+        yield entry
+
+
+async def diagnose_job(client: AWXClient, job: Job) -> FailureAnalysis:
+    """Analyze each available evidence source independently."""
+    if job.resource_type == JobResourceType.WORKFLOW_JOB:
+        analysis = await diagnose_workflow_job(client, job.id)
+        if not analysis.error_message:
+            analysis.error_message = job.job_explanation
+        return analysis
+    warnings: list[str] = []
+    try:
+        events = await client.get_job_events(
+            job.id, failed_only=True, resource_type=job.resource_type
+        )
+        warnings.extend(getattr(events, "warnings", ()))
+    except AWXAuthenticationError:
+        raise
+    except AWXClientError:
+        events = []
+        warnings.append("Failed events unavailable; diagnosis is partial.")
+    try:
+        stdout = await client.get_job_stdout(
+            job.id, "txt", 500, resource_type=job.resource_type
+        )
+    except AWXAuthenticationError:
+        raise
+    except AWXClientError:
+        stdout = ""
+        warnings.append("Stdout unavailable; diagnosis is partial.")
+    analysis = analyze_job_failure(
+        job.id,
+        events,
+        stdout,
+        resource_type=job.resource_type,
+        job_explanation=job.job_explanation,
+        artifacts=job.artifacts,
+    )
+    analysis.evidence = warnings + analysis.evidence
+    return analysis
 
 
 async def diagnose_workflow_job(
-    client: Any,
+    client: AWXClient,
     workflow_job_id: int,
     max_nodes: int = DEFAULT_MAX_WORKFLOW_NODES,
     max_failed_children: int = DEFAULT_MAX_FAILED_CHILDREN,
 ) -> FailureAnalysis:
-    """Diagnose a workflow job using nodes and failed child jobs.
-
-    The traversal is bounded: at most ``max_nodes`` workflow nodes are
-    inspected and at most ``max_failed_children`` failed children are
-    detailed.  Diagnostic output is bounded by truncating messages.
-    """
+    """Diagnose failed children and preserve partial results from nested workflows."""
     analysis = FailureAnalysis(
         job_id=workflow_job_id,
         category=FailureCategory.UNKNOWN,
         resource_type=JobResourceType.WORKFLOW_JOB,
     )
-
-    try:
-        nodes = await collect_workflow_nodes(client, workflow_job_id, max_nodes)
-    except AWXMCPError as exc:  # pragma: no cover - defensive
-        analysis.evidence.append(f"workflow nodes unavailable: {str(exc)[:200]}")
-        return analysis
-
-    failed_children: list[WorkflowChildFailure] = []
-    evidence: list[str] = []
-
-    inspected = 0
-    for node in nodes:
-        if inspected >= max_nodes:
-            evidence.append(f"workflow node traversal bounded at {max_nodes} nodes")
-            break
-        inspected += 1
-
-        child_id = node.job_id
-        if child_id is None:
-            continue
-        child_type = _child_resource_type(node) or JobResourceType.JOB
-
-        status = _node_status(node)
-        if status == JobStatus.SUCCESSFUL:
-            # Only inspect failed/canceled children in detail.
-            continue
-
-        if len(failed_children) >= max_failed_children:
-            evidence.append(
-                f"failed child traversal bounded at {max_failed_children} children"
+    async for node, child in walk_workflow(
+        client, workflow_job_id, analysis.evidence, max_nodes, failed_only=True
+    ):
+        if len(analysis.failed_children) >= max_failed_children:
+            analysis.evidence.append(
+                f"Failed child traversal bounded at {max_failed_children}; results are partial."
             )
             break
-
-        child: Job | None = None
-        try:
-            child = await client.get_job(child_id, resource_type=child_type)
-        except AWXMCPError:
-            child = None
-
-        child_status = child.status if child else status
-        if child_status not in FAILURE_STATUSES and status not in FAILURE_STATUSES:
-            continue
-
-        category: FailureCategory | None = None
-        error_message: str | None = None
-        child_explanation = child.job_explanation if child else None
-
-        if child_status in FAILURE_STATUSES:
-            try:
-                events = await client.get_job_events(
-                    child_id, failed_only=True, resource_type=child_type
-                )
-                stdout = ""
-                try:
-                    stdout = await client.get_job_stdout(
-                        child_id, "txt", 200, resource_type=child_type
-                    )
-                except AWXMCPError:
-                    stdout = ""
-                child_analysis = analyze_job_failure(
-                    child_id,
-                    events,
-                    stdout,
-                    resource_type=child_type,
-                    job_explanation=child_explanation,
-                    artifacts=child.artifacts if child else None,
-                )
-                category = child_analysis.category
-                error_message = child_analysis.error_message
-            except AWXMCPError:
-                category = None
-
-        failed_children.append(
+        detail = (
+            None
+            if child.resource_type == JobResourceType.WORKFLOW_JOB
+            else await diagnose_job(client, child)
+        )
+        if detail:
+            analysis.evidence.extend(
+                f"Job {child.id}: {item}" for item in detail.evidence
+            )
+            analysis.failed_events_count += detail.failed_events_count
+        analysis.failed_children.append(
             WorkflowChildFailure(
                 node_id=node.id,
-                job_id=child_id,
-                resource_type=child_type,
-                name=child.name if child else None,
-                status=child_status,
-                category=category,
-                job_explanation=child_explanation,
-                error_message=(error_message or "")[:500] or None,
+                job_id=child.id,
+                resource_type=child.resource_type,
+                name=child.name[:200],
+                status=child.status,
+                category=detail.category if detail else None,
+                job_explanation=(child.job_explanation or "")[:500] or None,
+                error_message=(
+                    (detail.error_message or "")[:500] or None if detail else None
+                ),
             )
         )
-
-    analysis.failed_children = failed_children
-    if evidence:
-        analysis.evidence = evidence
-
-    if failed_children:
-        first = failed_children[0]
+    if analysis.failed_children:
+        first = next(
+            (
+                child
+                for child in analysis.failed_children
+                if child.category not in (None, FailureCategory.UNKNOWN)
+            ),
+            analysis.failed_children[0],
+        )
         analysis.category = first.category or FailureCategory.UNKNOWN
         analysis.task_name = first.name
         analysis.error_message = first.error_message or first.job_explanation
-        analysis.suggested_fixes = _workflow_suggestions(first, failed_children)
-        analysis.failed_events_count = len(failed_children)
+        analysis.suggested_fixes = _workflow_suggestions(
+            first, [child for child in analysis.failed_children if child is not first]
+        )
     else:
         analysis.suggested_fixes = [
-            "No failed child jobs found. Inspect the workflow job output for details."
+            "No failed child jobs found in the inspected workflow nodes."
         ]
-
     return analysis
 
 
@@ -202,7 +225,7 @@ def _workflow_suggestions(
         suggestions.append(
             "Review the inventory source synchronization for the failed node"
         )
-    if len(failed_children) > 1:
-        ids = ", ".join(str(c.job_id) for c in failed_children[1:5])
+    if failed_children:
+        ids = ", ".join(str(c.job_id) for c in failed_children[:4])
         suggestions.append(f"Other failed children to inspect: {ids}")
     return suggestions

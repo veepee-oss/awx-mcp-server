@@ -1,9 +1,7 @@
 """Utility functions for parsing and analysis."""
 
 import re
-from typing import Optional
-
-from typing import Any
+from typing import Any, Optional
 
 from awx_mcp_server.domain import (
     FailureAnalysis,
@@ -43,7 +41,7 @@ def analyze_job_failure(
     # evidence in the job explanation, artifacts and stdout before falling
     # back to generic event classification.
     sync_category, sync_evidence = _classify_sync_failure(
-        resource_type, explanation, artifacts, stdout
+        resource_type, explanation, artifacts, "\n".join([stdout, *(event.stderr or event.stdout or "" for event in failed_events)])
     )
     if sync_category is not None:
         return FailureAnalysis(
@@ -123,26 +121,19 @@ def _classify_sync_failure(
         "failed to update project",
         "scm update",
         "unable to clone",
-        "git clone",
         "fatal: unable to access",
         "fatal: could not read from remote",
         "authentication failed for",
         "repository not found",
         "remote: repository not found",
-        "project update",
-        "scm_url",
         "no such remote",
     ]
     inventory_markers = [
-        "inventory source",
         "failed to update inventory",
-        "inventory update",
-        "inventory script",
-        "sourced from",
-        "source_vars",
+        "inventory script failed",
+        "failed to parse inventory",
         "could not fetch inventory",
         "no inventory",
-        "inventory_sources",
     ]
 
     evidence: list[str] = []
@@ -159,16 +150,16 @@ def _classify_sync_failure(
         _scan(stdout_lower, scm_markers, "stdout")
         # Artifacts of project updates often contain the SCM error.
         artifact_text = str(artifacts).lower()
-        _scan(artifact_text, scm_markers + ["error", "failed"], "artifacts")
-        if evidence or explanation:
+        _scan(artifact_text, scm_markers, "artifacts")
+        if evidence:
             return FailureCategory.SCM_SYNC_FAILURE, evidence
 
     if is_inv_type:
         _scan(explanation, inventory_markers, "job_explanation")
         _scan(stdout_lower, inventory_markers, "stdout")
         artifact_text = str(artifacts).lower()
-        _scan(artifact_text, inventory_markers + ["error", "failed"], "artifacts")
-        if evidence or explanation:
+        _scan(artifact_text, inventory_markers, "artifacts")
+        if evidence:
             return FailureCategory.INVENTORY_SYNC_FAILURE, evidence
 
     # Non-sync resource types can still expose an SCM/inventory sync failure

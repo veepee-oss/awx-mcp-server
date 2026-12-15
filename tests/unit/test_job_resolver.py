@@ -41,7 +41,7 @@ from awx_mcp_server.domain import JobResourceType
             JobResourceType.WORKFLOW_JOB,
             "/api/v2/workflow_jobs/",
             "/api/v2/workflow_jobs/42/",
-            "/api/v2/workflow_jobs/42/workflow_events/",
+            None,
             None,
         ),
         (
@@ -49,7 +49,7 @@ from awx_mcp_server.domain import JobResourceType
             "/api/v2/system_jobs/",
             "/api/v2/system_jobs/42/",
             "/api/v2/system_jobs/42/events/",
-            "/api/v2/system_jobs/42/stdout/",
+            None,
         ),
         (
             JobResourceType.AD_HOC_COMMAND,

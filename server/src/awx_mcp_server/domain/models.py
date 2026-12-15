@@ -7,6 +7,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
+from awx_mcp_server.domain.exceptions import AWXClientError
+
 
 class PlatformType(str, Enum):
     """Automation platform type."""
@@ -19,6 +21,7 @@ class PlatformType(str, Enum):
 class JobStatus(str, Enum):
     """AWX job status."""
 
+    NEW = "new"
     PENDING = "pending"
     WAITING = "waiting"
     RUNNING = "running"
@@ -26,6 +29,14 @@ class JobStatus(str, Enum):
     FAILED = "failed"
     ERROR = "error"
     CANCELED = "canceled"
+
+
+def parse_job_status(value: object) -> JobStatus:
+    """Reject missing or unknown controller statuses explicitly."""
+    try:
+        return JobStatus(value)
+    except ValueError:
+        raise AWXClientError("Unknown or missing AWX job status") from None
 
 
 class FailureCategory(str, Enum):
@@ -196,7 +207,6 @@ class Job(BaseModel):
 
 class JobEvent(BaseModel):
     """AWX job event."""
-    """AWX job event."""
 
     id: int
     event: str
@@ -210,6 +220,7 @@ class JobEvent(BaseModel):
     stdout: Optional[str] = None
     stderr: Optional[str] = None
     event_data: dict[str, Any] = Field(default_factory=dict)
+    job_id: int | None = None
 
 
 class FailureAnalysis(BaseModel):

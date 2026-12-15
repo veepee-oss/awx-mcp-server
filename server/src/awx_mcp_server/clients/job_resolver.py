@@ -10,8 +10,9 @@ ever derived from an API response or from user input.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, overload
 
-from awx_mcp_server.domain import JobResourceType
+from awx_mcp_server.domain import AWXClientError, JobResourceType
 
 API_PREFIX = "/api/v2"
 
@@ -33,7 +34,7 @@ _EVENTS_PATHS: dict[JobResourceType, str | None] = {
     JobResourceType.JOB: "job_events",
     JobResourceType.PROJECT_UPDATE: "events",
     JobResourceType.INVENTORY_UPDATE: "events",
-    JobResourceType.WORKFLOW_JOB: "workflow_events",
+    JobResourceType.WORKFLOW_JOB: None,
     JobResourceType.SYSTEM_JOB: "events",
     JobResourceType.AD_HOC_COMMAND: "events",
 }
@@ -44,7 +45,6 @@ _STDOUT_SUPPORTED: frozenset[JobResourceType] = frozenset(
         JobResourceType.JOB,
         JobResourceType.PROJECT_UPDATE,
         JobResourceType.INVENTORY_UPDATE,
-        JobResourceType.SYSTEM_JOB,
         JobResourceType.AD_HOC_COMMAND,
     }
 )
@@ -66,15 +66,15 @@ _UNIFIED_TYPE_FIELDS: dict[str, JobResourceType] = {
 }
 
 # Alternate field names used by some AWX/AAP versions.
-_ALT_TYPE_FIELDS = ("unified_job_type", "type")
+_ALT_TYPE_FIELDS = ("type", "unified_job_type")
 
 
-class UnknownJobResourceTypeError(Exception):
+class UnknownJobResourceTypeError(AWXClientError):
     """Raised when a resource type cannot be resolved."""
 
     def __init__(self, value: str):
         self.value = value
-        super().__init__(f"Unknown AWX job resource type: {value}")
+        super().__init__("Unknown or missing AWX job resource type")
 
 
 @dataclass(frozen=True)
@@ -139,40 +139,31 @@ def parse_resource_type(value: object) -> JobResourceType:
     raise UnknownJobResourceTypeError(str(value))
 
 
-def resource_type_from_payload(payload: dict) -> JobResourceType | None:
-    """Resolve a resource type from an AWX payload.
+@overload
+def resource_type_from_payload(
+    payload: dict, *, required: Literal[True]
+) -> JobResourceType: ...
 
-    Returns ``None`` when the payload does not identify its type.
-    """
+
+@overload
+def resource_type_from_payload(
+    payload: dict, *, required: Literal[False] = False
+) -> JobResourceType | None: ...
+
+
+def resource_type_from_payload(
+    payload: dict, *, required: bool = False
+) -> JobResourceType | None:
+    """Read the AWX discriminator; never infer a type from unrelated fields."""
     for field in _ALT_TYPE_FIELDS:
-        value = payload.get(field)
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            if normalized in _UNIFIED_TYPE_FIELDS:
-                return _UNIFIED_TYPE_FIELDS[normalized]
-            try:
-                return parse_resource_type(normalized)
-            except UnknownJobResourceTypeError:
-                continue
-    # Fall back on discriminator fields of the resource payload itself.
-    if payload.get("workflow_job") is not None and not payload.get("job_template"):
-        return JobResourceType.WORKFLOW_JOB
-    if payload.get("ad_hoc_command") is not None:
-        return JobResourceType.AD_HOC_COMMAND
-    if payload.get("system_job_template") is not None:
-        return JobResourceType.SYSTEM_JOB
-    if payload.get("project") is not None and payload.get("playbook") in (None, ""):
-        return JobResourceType.PROJECT_UPDATE
-    if payload.get("inventory_source") is not None:
-        return JobResourceType.INVENTORY_UPDATE
+        if payload.get(field) is not None:
+            value = payload[field]
+            if isinstance(value, str) and value in _UNIFIED_TYPE_FIELDS:
+                return _UNIFIED_TYPE_FIELDS[value]
+            raise UnknownJobResourceTypeError(str(value))
+    if required:
+        raise UnknownJobResourceTypeError("missing")
     return None
-
-
-def is_ambiguous_id(
-    resource_id: int, primary: JobResourceType, resolved: JobResourceType
-) -> bool:
-    """Return True when a request id resolves to a different type than asked."""
-    return primary != resolved
 
 
 def get_endpoints(resource_type: JobResourceType, resource_id: int) -> JobEndpoints:
