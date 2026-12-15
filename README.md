@@ -350,13 +350,31 @@ Both VS Code extension and web server support all 16 operations:
 - `list_job_templates` - List all job templates (with filtering)
 - `get_job_template` - Get template details by name/ID
 
-### Jobs
-- `list_jobs` - List all jobs (filter by status, date)
-- `get_job` - Get job details by ID
-- `job_launch` - Launch job from template
-- `job_cancel` - Cancel running job
-- `job_stdout` - Get job output/logs
-- `job_events` - Get job events (playbook tasks)
+### Jobs (Unified Job Support)
+The MCP tools `awx_job_get`, `awx_jobs_list`, `awx_job_stdout`,
+`awx_job_events` and `awx_job_failure_summary` automatically resolve the AWX
+unified job resource type (playbook job, project update, inventory update,
+workflow job, system job, ad hoc command) through `/api/v2/unified_jobs/`.
+
+- `awx_jobs_list` - List jobs (default: playbook jobs; optional `resource_type`
+  filter or `all_types=true` for the unified jobs endpoint)
+- `awx_job_get` - Get job details by ID (any unified job type)
+- `awx_job_stdout` - Get job output/logs (project/inventory updates, system
+  jobs and ad hoc commands included; workflow jobs have no stdout endpoint)
+- `awx_job_events` - Get job events (resource-specific events endpoints)
+- `awx_job_failure_summary` - Analyze failures (SCM/inventory sync evidence
+  classification, workflow nodes and failed child jobs)
+- `awx_job_launch` - Launch job from template (playbook jobs only)
+- `awx_job_cancel` - Cancel running job (playbook jobs only)
+- `awx_job_delete` - Delete job record (playbook jobs only)
+
+### Native HTTP Basic Authentication
+AWX/AAP/Tower basic auth is supported natively:
+- Set `AWX_USERNAME` and `AWX_PASSWORD` (optionally `AWX_AUTH_TYPE=basic`)
+- Or pass `X-AWX-Username` / `X-AWX-Password` (and `X-AWX-Auth-Type: basic`)
+  headers to the remote HTTP server
+- Token authentication via `AWX_TOKEN` / `X-AWX-Token` remains supported and
+  takes precedence unless `AWX_AUTH_TYPE=basic` is set
 
 ### Projects
 - `list_projects` - List all projects

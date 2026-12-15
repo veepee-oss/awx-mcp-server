@@ -5,6 +5,57 @@ All notable changes to the AWX MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - Unified AWX job support
+
+### Added
+- **Unified AWX job support**: automatic resolution of unified job resource
+  types via `/api/v2/unified_jobs/` for regular jobs, project updates,
+  inventory updates, workflow jobs, system jobs and ad hoc commands.
+- `JobResourceType` enum and backward-compatible `Job` / `FailureAnalysis`
+  domain model extensions (resource type, description, launch info, type
+  identifiers, evidence, failed workflow children).
+- Centralized unified job resolver with explicit, fixed endpoint mappings
+  (`clients/job_resolver.py`).
+- Optional `resource_type` filter on `awx_job_get`, `awx_jobs_list`,
+  `awx_job_stdout`, `awx_job_events`, `awx_job_failure_summary` and HTTP
+  endpoints; existing names, required parameters and default listing behavior
+  are preserved.
+- Explicit all-types listing mode (`all_types=true`) through the unified jobs
+  endpoint.
+- Resource-specific stdout and events endpoints (workflow jobs have no
+  stdout endpoint and use `workflow_events`).
+- Workflow diagnostics through workflow nodes and failed child jobs with
+  bounded traversal.
+- Evidence-based failure classification for SCM synchronization
+  (`scm_sync_failure`) and inventory synchronization
+  (`inventory_sync_failure`) failures.
+- Native HTTP Basic authentication support via `AWX_USERNAME`/`AWX_PASSWORD`,
+  `AWX_AUTH_TYPE=basic` and the `X-AWX-Auth-Type` header (token auth remains
+  the default when a token is provided).
+- Optional native HTTP Basic authentication gate on the `/mcp` endpoint via
+  `MCP_BASIC_USERNAME`/`MCP_BASIC_PASSWORD` (or `MCP_BASIC_AUTH` JSON), replacing
+  the need for an nginx auth sidecar.
+- Unit test suite using mocked API responses (`tests/unit/`).
+
+### Fixed
+- Project update polling with `wait=True` now returns the actual final status
+  (merged with the launch response for backward compatibility).
+- Permanent HTTP errors (401/403/404) are no longer retried; authentication
+  and permission errors are no longer reported as missing resources.
+- Environment variable logging no longer exposes credential values.
+
+### Security
+- Unified job capabilities are read-only; cancellation, deletion and launch
+  endpoints remain limited to regular playbook jobs.
+- Endpoint resolution is restricted to explicit known resource paths on the
+  configured AWX instance; no URLs from API responses are followed.
+- TLS verification and environment isolation are preserved.
+
+### Deployment
+- Removed the bundled nginx configuration and nginx-based Ingress templates
+  (deployment manifests only). The server exposes its HTTP/SSE API directly
+  through the Kubernetes Service / Helm chart; no nginx proxy is required.
+
 ## [1.2.0] - 2026-02-22
 
 ### Added

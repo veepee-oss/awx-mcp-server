@@ -323,6 +323,10 @@ show recent jobs page 2 with 5 per page
 ```
 
 ### Get Job Details (`awx_job_get`)
+The job resource type is resolved automatically via the unified jobs API.
+Supports: `job`, `project_update`, `inventory_update`, `workflow_job`,
+`system_job`, `ad_hoc_command`. Use the optional `resource_type` argument to
+force a type.
 ```
 get details for job 1
 check status of job 1
@@ -330,6 +334,29 @@ what is the state of job 5
 show job 3 details
 is job 1 finished
 get job 1 metadata
+get project update 385683
+show project update 385683 details
+show inventory update 42 details
+get workflow job 77 details
+get system job 12 details
+get ad hoc command 500 details
+get job 385683 as project_update
+```
+
+### List Jobs / Unified Job Types (`awx_jobs_list`)
+The default listing is unchanged (regular playbook jobs). Optional
+`resource_type` filters by type; `all_types=true` lists all unified job types
+through `/api/v2/unified_jobs/`.
+```
+list project updates
+show inventory updates
+list workflow jobs
+show system jobs
+list ad hoc commands
+show all unified jobs
+list recent jobs with all_types=true
+show failed project updates
+list workflow jobs page 2 with 10 per page
 ```
 
 ---
@@ -337,6 +364,8 @@ get job 1 metadata
 ## 12. Job Diagnostics
 
 ### Job Output / Logs (`awx_job_stdout`)
+Supports regular jobs, project updates, inventory updates, system jobs and ad
+hoc commands. Workflow jobs have no stdout endpoint.
 ```
 show job 1 output
 display console output for job 1
@@ -348,9 +377,14 @@ get job 1 stdout
 show job 5 output in json format
 show last 50 lines of job 1 output
 view terminal output for job 3
+show project update 385683 output
+show last 100 lines of inventory update 42 output
+show ad hoc command 500 output
 ```
 
 ### Job Events / Task Details (`awx_job_events`)
+Uses each resource type's dedicated events endpoint (including
+`workflow_events` for workflow jobs).
 ```
 show job 1 events
 list execution steps for job 1
@@ -360,9 +394,16 @@ view play-by-play for job 1
 show task results for job 3
 show only failed events for job 1
 list failed tasks in job 5
+show project update 385683 events
+show inventory update 42 events
+show workflow job 77 events
 ```
 
 ### Job Failure Analysis (`awx_job_failure_summary`)
+Workflow jobs are diagnosed via workflow nodes and failed child jobs.
+Project update SCM and inventory update synchronization failures are
+classified from concrete evidence (`scm_sync_failure`,
+`inventory_sync_failure`).
 ```
 why did job 1 fail
 analyze failure for job 1
@@ -373,6 +414,9 @@ diagnose job 3 problem
 show failure summary for job 1
 explain job 1 failure
 help me fix job 7 error
+why did project update 385683 fail
+why did workflow job 77 fail
+analyze inventory update 42 failure
 ```
 
 ---
