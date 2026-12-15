@@ -33,8 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AWX_AUTH_TYPE=basic` and the `X-AWX-Auth-Type` header (token auth remains
   the default when a token is provided).
 - Optional native HTTP Basic authentication gate on the `/mcp` endpoint via
-  `MCP_BASIC_USERNAME`/`MCP_BASIC_PASSWORD` (or `MCP_BASIC_AUTH` JSON), replacing
-  the need for an nginx auth sidecar.
+  `MCP_BASIC_USERNAME`/`MCP_BASIC_PASSWORD` (or `MCP_BASIC_AUTH` JSON).
 - Unit test suite using mocked API responses (`tests/unit/`).
 
 ### Fixed
@@ -50,11 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Endpoint resolution is restricted to explicit known resource paths on the
   configured AWX instance; no URLs from API responses are followed.
 - TLS verification and environment isolation are preserved.
-
-### Deployment
-- Removed the bundled nginx configuration and nginx-based Ingress templates
-  (deployment manifests only). The server exposes its HTTP/SSE API directly
-  through the Kubernetes Service / Helm chart; no nginx proxy is required.
 
 ## [1.2.0] - 2026-02-22
 
