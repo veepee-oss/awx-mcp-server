@@ -8,6 +8,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  test-job-regressions:
+    name: Offline Server Regression Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e './server[dev]'
+      - run: >-
+          python -m pytest -o asyncio_mode=auto tests/unit
+          tests/test_config.py tests/test_domain.py tests/test_parsing.py tests/test_server.py
+
   test-shared:
     name: Test Shared Library
     runs-on: ubuntu-latest
