@@ -3,7 +3,6 @@
 import asyncio
 import os
 from typing import Any, Optional
-from uuid import uuid4
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -12,17 +11,20 @@ from mcp.types import (
     Tool,
 )
 
+from awx_mcp_server import playbook_manager, project_registry
+from awx_mcp_server.auth import request_awx_context
 from awx_mcp_server.clients import CompositeAWXClient
 from awx_mcp_server.domain import (
     AllowlistViolationError,
-    AuditLog,
+    AWXMCPError,
+    CredentialError,
     CredentialType,
     EnvironmentConfig,
     NoActiveEnvironmentError,
+    PlatformType,
 )
 from awx_mcp_server.storage import ConfigManager, CredentialStore
-from awx_mcp_server.utils import analyze_job_failure, configure_logging, get_logger
-from awx_mcp_server import playbook_manager, project_registry
+from awx_mcp_server.utils import configure_logging, get_logger
 
 # Initialize logging
 configure_logging()
@@ -47,75 +49,52 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
     credential_store = CredentialStore(tenant_id=tenant_id)
 
 
+    def get_storage() -> tuple[ConfigManager, CredentialStore]:
+        context = request_awx_context.get()
+        if context is None:
+            return config_manager, credential_store
+        return ConfigManager(tenant_id=context[0]), CredentialStore(tenant_id=context[0])
+
     def get_active_client() -> tuple[EnvironmentConfig, CompositeAWXClient]:
         """Get client for active environment, falling back to environment variables if no config exists."""
+        context = request_awx_context.get()
+        request_config = context[1] if context else {}
+        manager, store = get_storage()
         try:
-            # Try to get stored environment
-            env = config_manager.get_active()
-            
-            # Determine credential type
+            env = manager.get_active()
+        except NoActiveEnvironmentError:
+            env = None
+        if env is not None:
             try:
-                username, secret = credential_store.get_credential(env.env_id, CredentialType.PASSWORD)
-                is_token = False
-            except Exception:
-                username, secret = credential_store.get_credential(env.env_id, CredentialType.TOKEN)
-                is_token = True
-            
-            client = CompositeAWXClient(env, username, secret, is_token)
-            return env, client
-            
-        except (NoActiveEnvironmentError, Exception) as e:
-            # Fall back to environment variables
-            logger.info(f"No stored environment found, checking environment variables: {e}")
-            
-            awx_base_url = os.getenv("AWX_BASE_URL")
-            awx_token = os.getenv("AWX_TOKEN")
-            awx_username = os.getenv("AWX_USERNAME")
-            awx_password = os.getenv("AWX_PASSWORD")
-            awx_platform = os.getenv("AWX_PLATFORM", "awx").lower()  # Default to AWX
-            awx_verify_ssl = os.getenv("AWX_VERIFY_SSL", "true").lower() == "true"
-            
-            # Validate platform type
-            from awx_mcp_server.domain import PlatformType
-            try:
-                platform_type = PlatformType(awx_platform)
-            except ValueError:
-                logger.warning(f"Invalid AWX_PLATFORM value '{awx_platform}', defaulting to 'awx'")
-                platform_type = PlatformType.AWX
-            
-            # Debug logging
-            logger.info(f"Environment variables: AWX_BASE_URL={awx_base_url}, AWX_PLATFORM={platform_type.value}, AWX_TOKEN={'*' * 10 if awx_token else None}, AWX_USERNAME={awx_username}, AWX_VERIFY_SSL={awx_verify_ssl}")
-            
-            if not awx_base_url:
-                raise NoActiveEnvironmentError(
-                    "No active environment configured and AWX_BASE_URL environment variable not set"
-                )
-            
-            # Create temporary environment from env vars
-            temp_env = EnvironmentConfig(
-                env_id=uuid4(),
-                name="default",
-                base_url=awx_base_url,
-                platform_type=platform_type,
-                verify_ssl=awx_verify_ssl,
-                is_default=True,
-                allowed_job_templates=[],
-                allowed_inventories=[]
-            )
-            
-            # Determine auth method
-            if awx_token:
-                logger.info("Using AWX_TOKEN from environment variables")
-                client = CompositeAWXClient(temp_env, "", awx_token, is_token=True)
-            elif awx_username and awx_password:
-                logger.info("Using AWX_USERNAME/AWX_PASSWORD from environment variables")
-                client = CompositeAWXClient(temp_env, awx_username, awx_password, is_token=False)
-            else:
-                raise NoActiveEnvironmentError(
-                    "No active environment configured and neither AWX_TOKEN nor AWX_USERNAME/AWX_PASSWORD set"
-                )
-            
-            return temp_env, client
+                username, secret = store.get_credential(env.env_id, CredentialType.PASSWORD)
+                return env, CompositeAWXClient(env, username, secret, is_token=False)
+            except CredentialError:
+                username, secret = store.get_credential(env.env_id, CredentialType.TOKEN)
+                return env, CompositeAWXClient(env, username, secret, is_token=True)
+
+        # A per-request controller must never inherit server credentials or TLS settings.
+        settings = request_config or (os.environ if not context or context[0] == "default" else {})
+        url = settings.get("AWX_BASE_URL") or settings.get("AWX_URL")
+        token = settings.get("AWX_TOKEN")
+        username = settings.get("AWX_USERNAME")
+        password = settings.get("AWX_PASSWORD")
+        auth = settings.get("AWX_AUTH_TYPE", "").strip().lower()
+        verify_ssl = settings.get("AWX_VERIFY_SSL", "true").strip().lower()
+        if not url or auth not in {"", "basic", "token"} or verify_ssl not in {"true", "false"}:
+            raise NoActiveEnvironmentError("Invalid or incomplete AWX configuration")
+        try:
+            platform = PlatformType(settings.get("AWX_PLATFORM", "awx").lower())
+            env = EnvironmentConfig(name="default", base_url=url, platform_type=platform,
+                                    verify_ssl=verify_ssl == "true", is_default=True)
+        except ValueError:
+            raise NoActiveEnvironmentError("Invalid AWX controller configuration") from None
+        if env.base_url.username is not None or env.base_url.password is not None:
+            raise NoActiveEnvironmentError("Configure AWX credentials separately from the controller URL")
+        if auth != "basic" and token:
+            return env, CompositeAWXClient(env, None, token, is_token=True)
+        if auth != "token" and username and password:
+            return env, CompositeAWXClient(env, username, password, is_token=False)
+        raise NoActiveEnvironmentError("Credentials for the selected AWX authentication method are required")
 
 
     def check_allowlist(env: EnvironmentConfig, template_id: int, template_name: str) -> None:
@@ -494,18 +473,30 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
         ),
         Tool(
             name="awx_job_get",
-            description="Get specific AWX job metadata and summary details including status, timing, template info, and playbook name. Use this to check a single job's current state, whether it succeeded or failed, and its start/finish times. Does NOT return console output or logs — use awx_job_stdout for that.",
+            description="Get specific AWX job metadata and summary details including status, timing, template info, and playbook name. Automatically resolves the job resource type (playbook job, project update, inventory update, workflow job, system job, ad hoc command) via the unified jobs API. Use this to check a single job's current state, whether it succeeded or failed, and its start/finish times. Does NOT return console output or logs — use awx_job_stdout for that.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "job_id": {"type": "number", "description": "Job ID from job execution"},
+                    "job_id": {"type": "number", "description": "Job ID (any unified job type)"},
+                    "resource_type": {
+                        "type": "string",
+                        "description": "Optional resource type filter (job, project_update, inventory_update, workflow_job, system_job, ad_hoc_command)",
+                        "enum": [
+                            "job",
+                            "project_update",
+                            "inventory_update",
+                            "workflow_job",
+                            "system_job",
+                            "ad_hoc_command",
+                        ],
+                    },
                 },
                 "required": ["job_id"],
             },
         ),
         Tool(
             name="awx_jobs_list",
-            description="Show/list/display/view recent AWX jobs, job execution history, completed jobs, running jobs, failed jobs, job status, job runs, playbook executions. Use this when user asks to 'show recent jobs', 'list jobs', 'view jobs', 'get jobs', 'display job history', 'see recent activity', 'check job status', or any query about AWX job executions with timestamps and results.",
+            description="Show/list/display/view recent AWX jobs, job execution history, completed jobs, running jobs, failed jobs, job status, job runs, playbook executions. By default lists regular playbook jobs. Use resource_type to filter by job type, or all_types=true to use the unified jobs endpoint across all types including project updates, inventory updates, workflow jobs, system jobs and ad hoc commands. Use this when user asks to 'show recent jobs', 'list jobs', 'view jobs', 'get jobs', 'display job history', 'see recent activity', 'check job status', or any query about AWX job executions with timestamps and results.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -513,6 +504,22 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                     "created_after": {"type": "string", "description": "Filter by created date (ISO format)"},
                     "page": {"type": "number", "description": "Page number (default: 1)"},
                     "page_size": {"type": "number", "description": "Page size (default: 25)"},
+                    "resource_type": {
+                        "type": "string",
+                        "description": "Optional resource type filter (job, project_update, inventory_update, workflow_job, system_job, ad_hoc_command)",
+                        "enum": [
+                            "job",
+                            "project_update",
+                            "inventory_update",
+                            "workflow_job",
+                            "system_job",
+                            "ad_hoc_command",
+                        ],
+                    },
+                    "all_types": {
+                        "type": "boolean",
+                        "description": "List all unified job types via /api/v2/unified_jobs/ (default: false)",
+                    },
                 },
             },
         ),
@@ -541,11 +548,23 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
         # Diagnostics
         Tool(
             name="awx_job_stdout",
-            description="Show/display/view/get the console output, stdout, logs, or terminal output of an AWX job execution. Use this when user asks to 'show job output', 'view job logs', 'display console output', 'get job stdout', 'show what the job printed', 'see the playbook output', 'show execution log', or any request to see the text/log output produced by a job run.",
+            description="Show/display/view/get the console output, stdout, logs, or terminal output of an AWX job execution. Supports regular playbook jobs, project updates, inventory updates, system jobs and ad hoc commands (workflow jobs have no stdout endpoint). Use this when user asks to 'show job output', 'view job logs', 'display console output', 'get job stdout', 'show what the job printed', 'see the playbook output', 'show execution log', or any request to see the text/log output produced by a job run.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "number", "description": "Job ID to retrieve output for"},
+                    "resource_type": {
+                        "type": "string",
+                        "description": "Optional resource type (auto-resolved when omitted)",
+                        "enum": [
+                            "job",
+                            "project_update",
+                            "inventory_update",
+                            "workflow_job",
+                            "system_job",
+                            "ad_hoc_command",
+                        ],
+                    },
                     "format": {
                         "type": "string",
                         "description": "Output format (txt or json)",
@@ -558,11 +577,23 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
         ),
         Tool(
             name="awx_job_events",
-            description="Show/list/view/get detailed events, tasks, plays, and execution steps of an AWX job. Use this when user asks to 'show job events', 'view job tasks', 'list execution steps', 'see what tasks ran', 'show detailed job activity', 'view play-by-play execution', or any request about the individual task/play events within a job run. Can filter to show only failed events.",
+            description="Show/list/view/get detailed events, tasks, plays, and execution steps of an AWX job. Supports regular playbook jobs, project updates, inventory updates, workflow jobs, system jobs and ad hoc commands using resource-specific event endpoints or workflow child events. Use this when user asks to 'show job events', 'view job tasks', 'list execution steps', 'see what tasks ran', 'show detailed job activity', 'view play-by-play execution', or any request about the individual task/play events within a job run. Can filter to show only failed events.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "number", "description": "Job ID to retrieve events for"},
+                    "resource_type": {
+                        "type": "string",
+                        "description": "Optional resource type (auto-resolved when omitted)",
+                        "enum": [
+                            "job",
+                            "project_update",
+                            "inventory_update",
+                            "workflow_job",
+                            "system_job",
+                            "ad_hoc_command",
+                        ],
+                    },
                     "failed_only": {"type": "boolean", "description": "Show only failed events (default: false)"},
                     "page": {"type": "number", "description": "Page number (default: 1)"},
                     "page_size": {"type": "number", "description": "Page size (default: 100)"},
@@ -572,11 +603,23 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
         ),
         Tool(
             name="awx_job_failure_summary",
-            description="Analyze/diagnose/debug/troubleshoot why an AWX job failed and get actionable fix suggestions. Use this when user asks 'why did job fail', 'analyze failure', 'debug job error', 'show failure summary', 'what went wrong with job', 'diagnose job problem', 'troubleshoot job', or any request to understand and fix a failed job execution.",
+            description="Analyze/diagnose/debug/troubleshoot why an AWX job failed and get actionable fix suggestions. Supports regular playbook jobs, project updates, inventory updates, workflow jobs, system jobs and ad hoc commands. Workflow jobs are diagnosed via workflow nodes and failed child jobs. Project update SCM and inventory update synchronization failures are classified from concrete evidence. Use this when user asks 'why did job fail', 'analyze failure', 'debug job error', 'show failure summary', 'what went wrong with job', 'diagnose job problem', 'troubleshoot job', or any request to understand and fix a failed job execution.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "number", "description": "Job ID of the failed job to analyze"},
+                    "resource_type": {
+                        "type": "string",
+                        "description": "Optional resource type (auto-resolved when omitted)",
+                        "enum": [
+                            "job",
+                            "project_update",
+                            "inventory_update",
+                            "workflow_job",
+                            "system_job",
+                            "ad_hoc_command",
+                        ],
+                    },
                 },
                 "required": ["job_id"],
             },
@@ -798,11 +841,14 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
     async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         """Handle tool calls."""
         try:
-            logger.info("tool_call", tool=name, arguments=arguments)
+            logger.info("tool_call", tool=name)
             
+            if name in {"env_list", "env_set_active", "env_get_active", "env_test_connection"}:
+                manager, store = get_storage()
+
             if name == "env_list":
-                envs = config_manager.list_environments()
-                active_name = config_manager.get_active_name()
+                envs = manager.list_environments()
+                active_name = manager.get_active_name()
                 
                 result = "Configured AWX Environments:\n\n"
                 for env in envs:
@@ -818,12 +864,12 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
             
             elif name == "env_set_active":
                 env_name = arguments["env_name"]
-                config_manager.set_active(env_name)
+                manager.set_active(env_name)
                 return [TextContent(type="text", text=f"Active environment set to: {env_name}")]
             
             elif name == "env_get_active":
                 try:
-                    env = config_manager.get_active()
+                    env = manager.get_active()
                     return [TextContent(type="text", text=f"Active environment: {env.name}")]
                 except NoActiveEnvironmentError:
                     return [TextContent(type="text", text="No active environment set")]
@@ -832,14 +878,14 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                 env_name = arguments.get("env_name")
                 
                 if env_name:
-                    env = config_manager.get_environment(env_name)
+                    env = manager.get_environment(env_name)
                     try:
-                        username, secret = credential_store.get_credential(
+                        username, secret = store.get_credential(
                             env.env_id, CredentialType.PASSWORD
                         )
                         is_token = False
                     except Exception:
-                        username, secret = credential_store.get_credential(
+                        username, secret = store.get_credential(
                             env.env_id, CredentialType.TOKEN
                         )
                         is_token = True
@@ -1281,20 +1327,37 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
             elif name == "awx_job_get":
                 env, client = get_active_client()
                 job_id = arguments["job_id"]
+                resource_type = arguments.get("resource_type")
                 
                 async with client:
-                    job = await client.get_job(job_id)
+                    job = await client.get_job(job_id, resource_type=resource_type)
                 
-                result = f"Job {job_id} Details:\n\n"
+                result = f"{job.type_label} {job_id} Details:\n\n"
+                result += f"Resource Type: {job.resource_type.value}\n"
                 result += f"Name: {job.name}\n"
                 result += f"Status: {job.status.value}\n"
-                result += f"Playbook: {job.playbook}\n"
+                if job.unified_job_type:
+                    result += f"Unified Job Type: {job.unified_job_type}\n"
+                if job.playbook:
+                    result += f"Playbook: {job.playbook}\n"
+                if job.description:
+                    result += f"Description: {job.description}\n"
+                if job.launched_by:
+                    result += f"Launched By: {job.launched_by}\n"
+                if job.created:
+                    result += f"Created: {job.created.isoformat()}\n"
                 if job.started:
                     result += f"Started: {job.started.isoformat()}\n"
                 if job.finished:
                     result += f"Finished: {job.finished.isoformat()}\n"
                 if job.elapsed:
                     result += f"Elapsed: {job.elapsed}s\n"
+                if job.job_explanation:
+                    result += f"Job Explanation: {job.job_explanation}\n"
+                if job.module_name:
+                    result += f"Module: {job.module_name}\n"
+                if job.limit:
+                    result += f"Limit: {job.limit}\n"
                 
                 return [TextContent(type="text", text=result)]
             
@@ -1307,13 +1370,17 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                         created_after=arguments.get("created_after"),
                         page=arguments.get("page", 1),
                         page_size=arguments.get("page_size", 25),
+                        resource_type=arguments.get("resource_type"),
+                        all_types=arguments.get("all_types", False),
                     )
                 
-                result = f"Recent Jobs ({len(jobs)}):\n\n"
+                title = "Unified Jobs" if arguments.get("all_types") else "Recent Jobs"
+                result = f"{title} ({len(jobs)}):\n\n"
                 for job in jobs:
-                    result += f"ID: {job.id} - {job.name}\n"
+                    result += f"ID: {job.id} - {job.name} [{job.resource_type.value}]\n"
                     result += f"  Status: {job.status.value}\n"
-                    result += f"  Playbook: {job.playbook}\n"
+                    if job.playbook:
+                        result += f"  Playbook: {job.playbook}\n"
                     if job.started:
                         result += f"  Started: {job.started.isoformat()}\n"
                     result += "\n"
@@ -1343,9 +1410,12 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                 job_id = arguments["job_id"]
                 format = arguments.get("format", "txt")
                 tail_lines = arguments.get("tail_lines")
+                resource_type = arguments.get("resource_type")
                 
                 async with client:
-                    stdout = await client.get_job_stdout(job_id, format, tail_lines)
+                    stdout = await client.get_job_stdout(
+                        job_id, format, tail_lines, resource_type=resource_type
+                    )
                 
                 result = f"Job {job_id} Output:\n\n{stdout}"
                 return [TextContent(type="text", text=result)]
@@ -1354,6 +1424,7 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                 env, client = get_active_client()
                 job_id = arguments["job_id"]
                 failed_only = arguments.get("failed_only", False)
+                resource_type = arguments.get("resource_type")
                 
                 async with client:
                     events = await client.get_job_events(
@@ -1361,10 +1432,15 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                         failed_only=failed_only,
                         page=arguments.get("page", 1),
                         page_size=arguments.get("page_size", 100),
+                        resource_type=resource_type,
                     )
                 
                 result = f"Job {job_id} Events ({len(events)}):\n\n"
+                for warning in getattr(events, "warnings", ()):
+                    result += f"{warning}\n"
                 for event in events:
+                    if event.job_id is not None:
+                        result += f"Job: {event.job_id}\n"
                     if event.task:
                         result += f"Task: {event.task}\n"
                     if event.host:
@@ -1380,16 +1456,15 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
             elif name == "awx_job_failure_summary":
                 env, client = get_active_client()
                 job_id = arguments["job_id"]
-                
+                resource_type = arguments.get("resource_type")
+
                 async with client:
-                    # Get job events and stdout
-                    events = await client.get_job_events(job_id, failed_only=True)
-                    stdout = await client.get_job_stdout(job_id, "txt", 500)
-                
-                # Analyze failure
-                analysis = analyze_job_failure(job_id, events, stdout)
-                
-                result = f"Job {job_id} Failure Analysis:\n\n"
+                    job = await client.get_job(job_id, resource_type=resource_type)
+                    from awx_mcp_server.utils.workflow import diagnose_job
+
+                    analysis = await diagnose_job(client, job)
+
+                result = f"{analysis.resource_type.label} {job_id} Failure Analysis:\n\n"
                 result += f"Category: {analysis.category.value}\n"
                 result += f"Failed Events: {analysis.failed_events_count}\n\n"
                 
@@ -1401,7 +1476,28 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
                     result += f"Host: {analysis.host}\n"
                 
                 if analysis.error_message:
-                    result += f"\nError Message:\n{analysis.error_message}\n"
+                    result += f"\nError Message:\n{analysis.error_message[:500]}\n"
+                
+                if analysis.evidence:
+                    result += "\nEvidence:\n"
+                    for item in analysis.evidence[:20]:
+                        result += f"- {item[:250]}\n"
+                    if len(analysis.evidence) > 20:
+                        result += "- Additional evidence omitted.\n"
+                
+                if analysis.failed_children:
+                    result += "\nFailed Children:\n"
+                    for child in analysis.failed_children:
+                        line = f"- {child.resource_type.value} {child.job_id}"
+                        if child.name:
+                            line += f" ({child.name})"
+                        if child.status:
+                            line += f" status={child.status.value}"
+                        if child.category:
+                            line += f" category={child.category.value}"
+                        result += line + "\n"
+                        if child.error_message:
+                            result += f"  {child.error_message[:200]}\n"
                 
                 if analysis.suggested_fixes:
                     result += "\n🔧 Suggested Fixes:\n\n"
@@ -1689,9 +1785,11 @@ def create_mcp_server(tenant_id: Optional[str] = None) -> Server:
             else:
                 return [TextContent(type="text", text=f"Unknown tool: {name}")]
         
-        except Exception as e:
-            logger.error("tool_error", tool=name, error=str(e))
-            return [TextContent(type="text", text=f"Error: {str(e)}")]
+        except AWXMCPError as exc:
+            return [TextContent(type="text", text=f"Error: {exc}")]
+        except Exception:
+            logger.error("tool_error", tool=name)
+            return [TextContent(type="text", text="Error: tool execution failed")]
 
     return mcp_server
 

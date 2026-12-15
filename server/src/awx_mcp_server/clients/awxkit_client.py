@@ -2,19 +2,21 @@
 
 import asyncio
 import json
-import subprocess
 from typing import Any, Optional
 
 from awx_mcp_server.clients.base import AWXClient
+from awx_mcp_server.clients.rest_client import RestAWXClient
 from awx_mcp_server.domain import (
     AWXClientError,
     EnvironmentConfig,
     Inventory,
     Job,
     JobEvent,
-    JobStatus,
+    JobResourceType,
     JobTemplate,
     Project,
+    WorkflowNode,
+    parse_job_status,
 )
 
 
@@ -82,27 +84,28 @@ class AwxkitClient(AWXClient):
                 env=env,
             )
             
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-            
+            try:
+                stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.communicate()
+                raise
             if process.returncode != 0:
-                error_msg = stderr.decode("utf-8", errors="replace").strip()
-                raise AWXClientError(f"awxkit command failed: {error_msg}")
-            
-            output = stdout.decode("utf-8", errors="replace").strip()
-            if not output:
-                return {}
-            
-            return json.loads(output)
+                raise AWXClientError("awxkit failed; verify the operation in AWX before retrying")
+            return json.loads(stdout) if stdout.strip() else {}
         except asyncio.TimeoutError:
-            raise AWXClientError(f"awxkit command timeout after {timeout}s")
-        except json.JSONDecodeError as e:
-            raise AWXClientError(f"Failed to parse awxkit output: {e}")
-        except FileNotFoundError:
-            raise AWXClientError(
-                "awxkit not found. Please install: pip install awxkit"
-            )
-        except Exception as e:
-            raise AWXClientError(f"awxkit command failed: {e}")
+            raise AWXClientError("awxkit timed out; verify the operation in AWX before retrying") from None
+        except ValueError:
+            raise AWXClientError("Invalid awxkit response; verify in AWX before retrying") from None
+        except OSError:
+            raise AWXClientError("Could not start awxkit") from None
+
+    def _rest_client(self) -> RestAWXClient:
+        return RestAWXClient(self.config, self.username, self.secret, self.is_token)
 
     async def test_connection(self) -> bool:
         """Test connection to AWX."""
@@ -193,13 +196,9 @@ class AwxkitClient(AWXClient):
         )
 
     async def update_project(self, project_id: int, wait: bool = True) -> dict[str, Any]:
-        """Update project from SCM."""
-        args = ["projects", "update", str(project_id)]
-        if wait:
-            args.append("--wait")
-        
-        data = await self._run_cli(args, timeout=300 if wait else 30)
-        return data if isinstance(data, dict) else {}
+        """Submit a project sync once and use the shared polling contract."""
+        async with self._rest_client() as client:
+            return await client.update_project(project_id, wait)
 
     async def list_inventories(
         self, name_filter: Optional[str] = None, page: int = 1, page_size: int = 25
@@ -248,28 +247,27 @@ class AwxkitClient(AWXClient):
         data = await self._run_cli(args)
         return self._parse_job(data if isinstance(data, dict) else {})
 
-    async def get_job(self, job_id: int) -> Job:
-        """Get job by ID."""
-        data = await self._run_cli(["jobs", "get", str(job_id)])
-        return self._parse_job(data if isinstance(data, dict) else {})
+    async def get_job(
+        self, job_id: int, resource_type: Optional[JobResourceType | str] = None
+    ) -> Job:
+        """Get unified job metadata through the controller API."""
+        async with self._rest_client() as client:
+            return await client.get_job(job_id, resource_type)
 
     async def list_jobs(
         self,
         status: Optional[str] = None,
         created_after: Optional[str] = None,
+        job_template_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 25,
+        resource_type: Optional[JobResourceType | str] = None,
+        all_types: bool = False,
     ) -> list[Job]:
-        """List jobs."""
-        args = ["jobs", "list", "--page", str(page), "--page-size", str(page_size)]
-        
-        if status:
-            args.extend(["--status", status])
-        
-        data = await self._run_cli(args)
-        results = data.get("results", []) if isinstance(data, dict) else data
-        
-        return [self._parse_job(item) for item in results]
+        """List unified or playbook jobs with controller-supported filters."""
+        async with self._rest_client() as client:
+            return await client.list_jobs(status, created_after, job_template_id, page, page_size,
+                                          resource_type, all_types)
 
     async def cancel_job(self, job_id: int) -> dict[str, Any]:
         """Cancel running job."""
@@ -277,47 +275,65 @@ class AwxkitClient(AWXClient):
         return data if isinstance(data, dict) else {}
 
     async def get_job_stdout(
-        self, job_id: int, format: str = "txt", tail_lines: Optional[int] = None
+        self,
+        job_id: int,
+        format: str = "txt",
+        tail_lines: Optional[int] = None,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> str:
-        """Get job stdout - not well supported by awxkit CLI, use REST."""
-        raise NotImplementedError("Use REST client for stdout retrieval")
+        async with self._rest_client() as client:
+            return await client.get_job_stdout(job_id, format, tail_lines, resource_type)
 
     async def get_job_events(
-        self, job_id: int, failed_only: bool = False, page: int = 1, page_size: int = 100
+        self,
+        job_id: int,
+        failed_only: bool = False,
+        page: int = 1,
+        page_size: int = 100,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> list[JobEvent]:
-        """Get job events - not well supported by awxkit CLI, use REST."""
-        raise NotImplementedError("Use REST client for job events")
+        async with self._rest_client() as client:
+            return await client.get_job_events(job_id, failed_only, page, page_size, resource_type)
 
-    def _parse_job(self, data: dict[str, Any]) -> Job:
+    async def get_job_workflow_nodes(self, workflow_job_id: int) -> list[WorkflowNode]:
+        async with self._rest_client() as client:
+            return await client.get_job_workflow_nodes(workflow_job_id)
+
+    def _parse_job(
+        self, data: dict[str, Any], resource_type: Optional[JobResourceType] = None
+    ) -> Job:
         """Parse job from CLI output."""
         from datetime import datetime
         
-        started = None
-        finished = None
-        
-        if data.get("started"):
+        def _parse_dt(value: Any) -> Any:
+            if not value or not isinstance(value, str):
+                return None
             try:
-                started = datetime.fromisoformat(data["started"].replace("Z", "+00:00"))
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
             except Exception:
-                pass
+                return None
         
-        if data.get("finished"):
-            try:
-                finished = datetime.fromisoformat(data["finished"].replace("Z", "+00:00"))
-            except Exception:
-                pass
+        extra_vars = data.get("extra_vars", {})
+        if not isinstance(extra_vars, dict):
+            extra_vars = {}
         
         return Job(
             id=data["id"],
-            name=data["name"],
-            status=JobStatus(data["status"]),
+            name=data.get("name", ""),
+            status=parse_job_status(data.get("status")),
             job_template=data.get("job_template"),
             inventory=data.get("inventory"),
             project=data.get("project"),
-            playbook=data.get("playbook", ""),
-            extra_vars=data.get("extra_vars", {}),
-            started=started,
-            finished=finished,
+            playbook=data.get("playbook", "") or "",
+            extra_vars=extra_vars,
+            started=_parse_dt(data.get("started")),
+            finished=_parse_dt(data.get("finished")),
             elapsed=data.get("elapsed"),
-            artifacts=data.get("artifacts", {}),
+            artifacts=data.get("artifacts", {}) or {},
+            resource_type=resource_type or JobResourceType.JOB,
+            unified_job_type=data.get("type"),
+            description=data.get("description"),
+            created=_parse_dt(data.get("created")),
+            failed=data.get("failed"),
+            job_explanation=data.get("job_explanation"),
         )

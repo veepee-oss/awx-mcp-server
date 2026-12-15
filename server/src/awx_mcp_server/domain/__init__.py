@@ -1,12 +1,12 @@
 """Domain models package."""
 
 from awx_mcp_server.domain.exceptions import (
+    AllowlistViolationError,
     AWXAuthenticationError,
     AWXClientError,
     AWXConnectionError,
     AWXMCPError,
     AWXPermissionError,
-    AllowlistViolationError,
     ConfigurationError,
     CredentialError,
     EnvironmentAlreadyExistsError,
@@ -26,10 +26,14 @@ from awx_mcp_server.domain.models import (
     Inventory,
     Job,
     JobEvent,
+    JobResourceType,
     JobStatus,
     JobTemplate,
     PlatformType,
     Project,
+    WorkflowChildFailure,
+    WorkflowNode,
+    parse_job_status,
 )
 
 __all__ = [
@@ -59,7 +63,11 @@ __all__ = [
     "Job",
     "JobEvent",
     "JobStatus",
+    "parse_job_status",
+    "JobResourceType",
     "FailureAnalysis",
     "FailureCategory",
+    "WorkflowChildFailure",
+    "WorkflowNode",
     "AuditLog",
 ]

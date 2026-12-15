@@ -174,16 +174,20 @@ def jobs():
 
 @jobs.command("list")
 @click.option("--status", help="Filter by status (failed, running, successful)")
+@click.option("--resource-type", help="Filter by resource type (job, project_update, inventory_update, workflow_job, system_job, ad_hoc_command)")
+@click.option("--all-types", is_flag=True, help="List all unified job types")
 @click.option("--page", default=1, help="Page number")
 @click.option("--page-size", default=10, help="Results per page")
-def jobs_list(status, page, page_size):
+def jobs_list(status, resource_type, all_types, page, page_size):
     """List jobs."""
     async def list_jobs():
         client = await get_client()
         results = await client.list_jobs(
             status=status,
             page=page,
-            page_size=page_size
+            page_size=page_size,
+            resource_type=resource_type,
+            all_types=all_types,
         )
         
         if not results:
@@ -192,6 +196,7 @@ def jobs_list(status, page, page_size):
         
         table = Table(title="Jobs")
         table.add_column("ID", style="cyan")
+        table.add_column("Type", style="magenta")
         table.add_column("Name", style="green")
         table.add_column("Status", style="yellow")
         table.add_column("Started", style="white")
@@ -199,6 +204,7 @@ def jobs_list(status, page, page_size):
         for j in results:
             table.add_row(
                 str(j.id),
+                j.resource_type.value,
                 j.name,
                 j.status,
                 str(j.started) if j.started else "Not started"
@@ -211,13 +217,15 @@ def jobs_list(status, page, page_size):
 
 @jobs.command("get")
 @click.argument("job_id", type=int)
-def jobs_get(job_id):
+@click.option("--resource-type", help="Resource type (auto-resolved when omitted)")
+def jobs_get(job_id, resource_type):
     """Get job details."""
     async def get_job():
         client = await get_client()
-        job = await client.get_job(job_id)
+        job = await client.get_job(job_id, resource_type=resource_type)
         
-        console.print(f"\n[bold]Job {job.id}:[/bold] {job.name}")
+        console.print(f"\n[bold]{job.type_label} {job.id}:[/bold] {job.name}")
+        console.print(f"[bold]Resource Type:[/bold] {job.resource_type.value}")
         console.print(f"[bold]Status:[/bold] {job.status}")
         console.print(f"[bold]Started:[/bold] {job.started}")
         console.print(f"[bold]Finished:[/bold] {job.finished}")
@@ -259,11 +267,15 @@ def jobs_cancel(job_id):
 
 @jobs.command("stdout")
 @click.argument("job_id", type=int)
-def jobs_stdout(job_id):
+@click.option("--resource-type", help="Resource type (auto-resolved when omitted)")
+@click.option("--tail-lines", type=int, help="Number of lines from end")
+def jobs_stdout(job_id, resource_type, tail_lines):
     """Get job output."""
     async def get_stdout():
         client = await get_client()
-        output = await client.get_job_stdout(job_id)
+        output = await client.get_job_stdout(
+            job_id, tail_lines=tail_lines, resource_type=resource_type
+        )
         console.print(output)
     
     asyncio.run(get_stdout())
@@ -271,13 +283,16 @@ def jobs_stdout(job_id):
 
 @jobs.command("events")
 @click.argument("job_id", type=int)
+@click.option("--resource-type", help="Resource type (auto-resolved when omitted)")
 @click.option("--page", default=1)
 @click.option("--page-size", default=50)
-def jobs_events(job_id, page, page_size):
+def jobs_events(job_id, resource_type, page, page_size):
     """Get job events."""
     async def get_events():
         client = await get_client()
-        events = await client.get_job_events(job_id, page, page_size)
+        events = await client.get_job_events(
+            job_id, page=page, page_size=page_size, resource_type=resource_type
+        )
         
         for event in events[:20]:  # Show first 20
             console.print(f"[cyan]{event.event}[/cyan] - {event.task or 'N/A'}")

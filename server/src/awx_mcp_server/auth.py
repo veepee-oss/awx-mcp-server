@@ -2,10 +2,15 @@
 
 import hashlib
 import secrets
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Optional
 
 from pydantic import BaseModel
+
+request_awx_context: ContextVar[tuple[str, dict[str, str]] | None] = ContextVar(
+    "request_awx_context", default=None
+)
 
 
 class APIKey(BaseModel):

@@ -7,6 +7,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
+from awx_mcp_server.domain.exceptions import AWXClientError
+
 
 class PlatformType(str, Enum):
     """Automation platform type."""
@@ -19,6 +21,7 @@ class PlatformType(str, Enum):
 class JobStatus(str, Enum):
     """AWX job status."""
 
+    NEW = "new"
     PENDING = "pending"
     WAITING = "waiting"
     RUNNING = "running"
@@ -26,6 +29,14 @@ class JobStatus(str, Enum):
     FAILED = "failed"
     ERROR = "error"
     CANCELED = "canceled"
+
+
+def parse_job_status(value: object) -> JobStatus:
+    """Reject missing or unknown controller statuses explicitly."""
+    try:
+        return JobStatus(value)
+    except ValueError:
+        raise AWXClientError("Unknown or missing AWX job status") from None
 
 
 class FailureCategory(str, Enum):
@@ -38,7 +49,32 @@ class FailureCategory(str, Enum):
     MODULE_FAILURE = "module_failure"
     CONNECTION_TIMEOUT = "connection_timeout"
     PERMISSION_DENIED = "permission_denied"
+    SCM_SYNC_FAILURE = "scm_sync_failure"
+    INVENTORY_SYNC_FAILURE = "inventory_sync_failure"
     UNKNOWN = "unknown"
+
+
+class JobResourceType(str, Enum):
+    """AWX unified job resource type."""
+
+    JOB = "job"
+    PROJECT_UPDATE = "project_update"
+    INVENTORY_UPDATE = "inventory_update"
+    WORKFLOW_JOB = "workflow_job"
+    SYSTEM_JOB = "system_job"
+    AD_HOC_COMMAND = "ad_hoc_command"
+
+    @property
+    def label(self) -> str:
+        """Human readable label."""
+        return {
+            JobResourceType.JOB: "Job",
+            JobResourceType.PROJECT_UPDATE: "Project Update",
+            JobResourceType.INVENTORY_UPDATE: "Inventory Update",
+            JobResourceType.WORKFLOW_JOB: "Workflow Job",
+            JobResourceType.SYSTEM_JOB: "System Job",
+            JobResourceType.AD_HOC_COMMAND: "Ad Hoc Command",
+        }[self]
 
 
 class EnvironmentConfig(BaseModel):
@@ -125,7 +161,7 @@ class Inventory(BaseModel):
 
 
 class Job(BaseModel):
-    """AWX job."""
+    """AWX unified job (playbook job, project/inventory update, workflow, system job, ad hoc command)."""
 
     id: int
     name: str
@@ -133,12 +169,40 @@ class Job(BaseModel):
     job_template: Optional[int] = None
     inventory: Optional[int] = None
     project: Optional[int] = None
-    playbook: str
+    playbook: str = ""
     extra_vars: dict[str, Any] = Field(default_factory=dict)
     started: Optional[datetime] = None
     finished: Optional[datetime] = None
     elapsed: Optional[float] = None
     artifacts: dict[str, Any] = Field(default_factory=dict)
+
+    # Unified job extensions (backward compatible defaults)
+    resource_type: JobResourceType = JobResourceType.JOB
+    unified_job_type: Optional[str] = None
+    description: Optional[str] = None
+    created: Optional[datetime] = None
+    launched_by: Optional[str] = None
+    failed: Optional[bool] = None
+    job_explanation: Optional[str] = None
+    launch_type: Optional[str] = None
+    limit: Optional[str] = None
+    verbosity: Optional[int] = None
+
+    # Type specific identifiers
+    project_update: Optional[int] = None
+    inventory_update: Optional[int] = None
+    workflow_job: Optional[int] = None
+    system_job_template: Optional[int] = None
+    ad_hoc_command: Optional[int] = None
+    inventory_source: Optional[int] = None
+    workflow_job_template: Optional[int] = None
+    module_name: Optional[str] = None
+    module_args: Optional[str] = None
+
+    @property
+    def type_label(self) -> str:
+        """Human readable resource type label."""
+        return self.resource_type.label
 
 
 class JobEvent(BaseModel):
@@ -156,6 +220,7 @@ class JobEvent(BaseModel):
     stdout: Optional[str] = None
     stderr: Optional[str] = None
     event_data: dict[str, Any] = Field(default_factory=dict)
+    job_id: int | None = None
 
 
 class FailureAnalysis(BaseModel):
@@ -172,6 +237,33 @@ class FailureAnalysis(BaseModel):
     stderr: Optional[str] = None
     suggested_fixes: list[str] = Field(default_factory=list)
     failed_events_count: int = 0
+    resource_type: JobResourceType = JobResourceType.JOB
+    evidence: list[str] = Field(default_factory=list)
+    failed_children: list["WorkflowChildFailure"] = Field(default_factory=list)
+
+
+class WorkflowChildFailure(BaseModel):
+    """Failed child job of a workflow job node."""
+
+    node_id: Optional[int] = None
+    job_id: int
+    resource_type: JobResourceType
+    name: Optional[str] = None
+    status: Optional[JobStatus] = None
+    category: Optional[FailureCategory] = None
+    job_explanation: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+class WorkflowNode(BaseModel):
+    """Node of a workflow job."""
+
+    id: int
+    unified_job_template: Optional[int] = None
+    job_id: Optional[int] = None
+    resource_type: Optional[JobResourceType] = None
+    status: Optional[JobStatus] = None
+    summary_fields: dict[str, Any] = Field(default_factory=dict)
 
 
 class AuditLog(BaseModel):
