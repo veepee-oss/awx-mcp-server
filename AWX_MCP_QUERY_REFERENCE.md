@@ -383,8 +383,14 @@ show ad hoc command 500 output
 ```
 
 ### Job Events / Task Details (`awx_job_events`)
-Uses each resource type's dedicated events endpoint (including
-`workflow_events` for workflow jobs).
+Workflow jobs use `workflow_nodes` and the event endpoints of visible child
+jobs. The aggregate uses workflow-node ID order and child event counter order,
+not global timestamp order. Results can be partial: the scan is limited to 50
+nodes, five workflow levels, five event pages per child, and 25 event-page
+requests. Missing child diagnostics and scan limits are reported in the output.
+System jobs expose `result_stdout` on the job detail and a separate `events` list.
+An empty unified lookup means the ID is not visible or does not exist. Only an
+HTTP 404 on the collection itself falls back to legacy playbook lookup.
 ```
 show job 1 events
 list execution steps for job 1

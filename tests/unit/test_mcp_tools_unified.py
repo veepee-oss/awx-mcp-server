@@ -1,7 +1,6 @@
 """MCP tool layer tests for unified job support."""
 
 import asyncio
-import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,7 +9,11 @@ from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AWX_BASE_URL", "https://awx.example.test")
+    monkeypatch.setenv("AWX_TOKEN", "fixture-token")
+    monkeypatch.delenv("AWX_AUTH_TYPE", raising=False)
     from awx_mcp_server.mcp_server import create_mcp_server
 
     return create_mcp_server()
@@ -48,8 +51,6 @@ def test_job_get_auto_resolved_project_update(server, fake_client):
     with patch(
         "awx_mcp_server.mcp_server.CompositeAWXClient", return_value=fake_client
     ):
-        os.environ["AWX_BASE_URL"] = "https://awx.example.test"
-        os.environ["AWX_TOKEN"] = "token"
         output = _call(server, "awx_job_get", {"job_id": 385683})
     assert "Project Update 385683" in output
     assert "project_update" in output
@@ -74,8 +75,6 @@ def test_jobs_list_all_types_and_resource_type(server, fake_client):
             ),
         ]
     )
-    os.environ["AWX_BASE_URL"] = "https://awx.example.test"
-    os.environ["AWX_TOKEN"] = "token"
     with patch(
         "awx_mcp_server.mcp_server.CompositeAWXClient", return_value=fake_client
     ):
@@ -93,8 +92,6 @@ def test_jobs_list_all_types_and_resource_type(server, fake_client):
 
 def test_job_stdout_passes_resource_type(server, fake_client):
     fake_client.get_job_stdout = AsyncMock(return_value="hello")
-    os.environ["AWX_BASE_URL"] = "https://awx.example.test"
-    os.environ["AWX_TOKEN"] = "token"
     with patch(
         "awx_mcp_server.mcp_server.CompositeAWXClient", return_value=fake_client
     ):
@@ -110,8 +107,6 @@ def test_job_stdout_passes_resource_type(server, fake_client):
 
 def test_job_events_passes_resource_type(server, fake_client):
     fake_client.get_job_events = AsyncMock(return_value=[])
-    os.environ["AWX_BASE_URL"] = "https://awx.example.test"
-    os.environ["AWX_TOKEN"] = "token"
     with patch(
         "awx_mcp_server.mcp_server.CompositeAWXClient", return_value=fake_client
     ):
@@ -134,8 +129,6 @@ def test_failure_summary_workflow_uses_diagnostics(server, fake_client):
         )
     )
     fake_client.get_job_workflow_nodes = AsyncMock(return_value=[])
-    os.environ["AWX_BASE_URL"] = "https://awx.example.test"
-    os.environ["AWX_TOKEN"] = "token"
     with patch(
         "awx_mcp_server.mcp_server.CompositeAWXClient", return_value=fake_client
     ):

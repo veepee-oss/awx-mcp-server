@@ -354,14 +354,14 @@ Both VS Code extension and web server support all 16 operations:
 The MCP tools `awx_job_get`, `awx_jobs_list`, `awx_job_stdout`,
 `awx_job_events` and `awx_job_failure_summary` automatically resolve the AWX
 unified job resource type (playbook job, project update, inventory update,
-workflow job, system job, ad hoc command) through `/api/v2/unified_jobs/`.
+workflow job, system job, ad hoc command) through a filtered `GET /api/v2/unified_jobs/?id=<id>`. An explicit `resource_type` skips discovery.
 
 - `awx_jobs_list` - List jobs (default: playbook jobs; optional `resource_type`
   filter or `all_types=true` for the unified jobs endpoint)
 - `awx_job_get` - Get job details by ID (any unified job type)
 - `awx_job_stdout` - Get job output/logs (project/inventory updates, system
   jobs and ad hoc commands included; workflow jobs have no stdout endpoint)
-- `awx_job_events` - Get job events (resource-specific events endpoints)
+- `awx_job_events` - Get resource-specific events or a bounded page of events from workflow children
 - `awx_job_failure_summary` - Analyze failures (SCM/inventory sync evidence
   classification, workflow nodes and failed child jobs)
 - `awx_job_launch` - Launch job from template (playbook jobs only)
@@ -374,7 +374,13 @@ AWX/AAP/Tower basic auth is supported natively:
 - Or pass `X-AWX-Username` / `X-AWX-Password` (and `X-AWX-Auth-Type: basic`)
   headers to the remote HTTP server
 - Token authentication via `AWX_TOKEN` / `X-AWX-Token` remains supported and
-  takes precedence unless `AWX_AUTH_TYPE=basic` is set
+  takes precedence unless `AWX_AUTH_TYPE=basic` is set. Request-supplied controller
+  settings and credentials must be supplied together and do not inherit server credentials.
+
+For inbound MCP authentication over HTTPS, configure `MCP_BASIC_USERNAME` and
+`MCP_BASIC_PASSWORD`, or a `MCP_BASIC_AUTH` JSON object mapping usernames to passwords.
+Incomplete or malformed configuration denies requests to `/mcp` and `/mcp/sse`.
+This setting does not authenticate the separate REST API or change AWX RBAC.
 
 ### Projects
 - `list_projects` - List all projects

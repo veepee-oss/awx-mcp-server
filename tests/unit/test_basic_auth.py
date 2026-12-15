@@ -35,30 +35,31 @@ async def test_token_auth_uses_bearer_scheme(make_client):
     await client.client.aclose()
 
 
-def test_env_basic_auth_no_secret_logged(caplog, monkeypatch):
-    from awx_mcp_server.mcp_server import create_mcp_server
+def test_env_basic_auth_no_secret_logged(caplog, monkeypatch, tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
 
+    from awx_mcp_server import mcp_server
+    from mcp.types import CallToolRequest, CallToolRequestParams
+
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AWX_BASE_URL", "https://awx.example.test")
     monkeypatch.setenv("AWX_USERNAME", "admin")
-    monkeypatch.setenv("AWX_PASSWORD", "super-secret-password")
-    monkeypatch.delenv("AWX_TOKEN", raising=False)
+    monkeypatch.setenv("AWX_PASSWORD", "fixture-secret-password")
+    monkeypatch.setenv("AWX_TOKEN", "ignored-token")
     monkeypatch.setenv("AWX_AUTH_TYPE", "basic")
-
-    server = create_mcp_server()
+    client = MagicMock()
+    client.list_jobs = AsyncMock(return_value=[])
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(mcp_server, "CompositeAWXClient", factory)
+    server = mcp_server.create_mcp_server()
+    handler = server.request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name="awx_jobs_list", arguments={}),
+    )
     with caplog.at_level("INFO"):
-        handler = server.request_handlers[
-            __import__("mcp.types", fromlist=["CallToolRequest"]).CallToolRequest
-        ]
-        import asyncio
-
-        from mcp.types import CallToolRequest, CallToolRequestParams
-
-        asyncio.run(
-            handler(
-                CallToolRequest(
-                    method="tools/call",
-                    params=CallToolRequestParams(name="awx_jobs_list", arguments={}),
-                )
-            )
-        )
-    assert "super-secret-password" not in caplog.text
+        asyncio.run(handler(request))
+    assert factory.call_args.args[1:] == ("admin", "fixture-secret-password")
+    assert factory.call_args.kwargs == {"is_token": False}
+    assert "fixture-secret-password" not in caplog.text

@@ -1,28 +1,29 @@
 """HTTP server implementation for remote MCP access with monitoring."""
 
 import asyncio
+import base64
+import binascii
+import hmac
 import json
+import os
 import secrets
 from datetime import datetime, timedelta
-from typing import Any, Optional, AsyncIterator
-from collections.abc import Sequence
+from typing import Any, AsyncIterator, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Depends, Header
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mcp.server import Server
-from mcp.types import TextContent, ImageContent, EmbeddedResource
 from pydantic import BaseModel
-import structlog
 
+from awx_mcp_server.auth import request_awx_context
 from awx_mcp_server.monitoring import (
-    monitoring_service,
-    RequestTimer,
     CONTENT_TYPE_LATEST,
+    RequestTimer,
+    monitoring_service,
 )
 
 # Import local components
-from awx_mcp_server.storage import ConfigManager, CredentialStore
 from awx_mcp_server.utils import configure_logging, get_logger
 
 logger = get_logger(__name__)
@@ -99,52 +100,44 @@ def verify_basic_auth(request: Request) -> None:
     a reverse proxy Basic auth layer (e.g. nginx htpasswd).  When disabled,
     the endpoint keeps its existing behavior.
     """
-    import base64
-    import hmac
-    import json
-    import os
-
     username = os.getenv("MCP_BASIC_USERNAME")
     password = os.getenv("MCP_BASIC_PASSWORD")
     raw_users = os.getenv("MCP_BASIC_AUTH")
-    if not (username and password) and not raw_users:
+    if username is None and password is None and raw_users is None:
         return
 
-    header = request.headers.get("authorization", "")
-    if not header.lower().startswith("basic "):
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
-        )
-    try:
-        decoded = base64.b64decode(header.split(" ", 1)[1].strip()).decode("utf-8")
-        supplied_user, supplied_password = decoded.split(":", 1)
-    except Exception:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
-        ) from None
-
+    denied = HTTPException(
+        status_code=401, detail="Authentication required",
+        headers={"WWW-Authenticate": 'Basic realm="AWX-MCP", charset="UTF-8"'},
+    )
     users: dict[str, str] = {}
-    if username and password:
+    if username is not None or password is not None:
+        if not username or not username.strip() or ":" in username or not password or not password.strip():
+            raise denied
         users[username] = password
-    if raw_users:
+    if raw_users is not None:
         try:
             parsed = json.loads(raw_users)
-            if isinstance(parsed, dict):
-                users.update({str(k): str(v) for k, v in parsed.items()})
-        except json.JSONDecodeError:
-            pass
+        except ValueError:
+            raise denied from None
+        if not isinstance(parsed, dict) or not parsed or any(
+            not key.strip() or ":" in key or not isinstance(value, str) or not value.strip()
+            for key, value in parsed.items()
+        ) or users.keys() & parsed.keys():
+            raise denied
+        users.update(parsed)
 
-    expected = users.get(supplied_user)
-    if expected is None or not hmac.compare_digest(supplied_password, expected):
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
-        )
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "basic" or len(encoded) > 8192:
+        raise denied
+    try:
+        supplied_user, supplied_password = base64.b64decode(encoded, validate=True).decode("utf-8").split(":", 1)
+        expected = users.get(supplied_user)
+        matched = hmac.compare_digest(supplied_password.encode(), (expected or "").encode())
+    except (ValueError, UnicodeError, binascii.Error):
+        raise denied from None
+    if expected is None or not matched:
+        raise denied
 
 
 def extract_awx_config_from_headers(request: Request) -> dict[str, str]:
@@ -213,7 +206,7 @@ async def process_mcp_message(mcp_server: Server, message: dict, tenant_id: str)
             tool_name = params.get("name")
             tool_args = params.get("arguments", {})
             
-            logger.info("tool_call", tenant_id=tenant_id, tool=tool_name, args=tool_args)
+            logger.info("tool_call", tenant_id=tenant_id, tool=tool_name)
             
             # Create proper MCP request using class type as key
             from mcp.types import CallToolRequest
@@ -275,16 +268,14 @@ async def process_mcp_message(mcp_server: Server, message: dict, tenant_id: str)
             "result": result,
         }
         
-    except Exception as e:
-        logger.error("process_mcp_message_error", method=method, error=str(e), tenant_id=tenant_id)
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.error("process_mcp_message_error", method=method, tenant_id=tenant_id)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "error": {
                 "code": -32603,
-                "message": f"Internal error: {str(e)}",
+                "message": "Internal error",
             }
         }
 
@@ -312,9 +303,8 @@ def create_app(mcp_server: Server) -> FastAPI:
     async def monitoring_middleware(request: Request, call_next):
         """Middleware to track all requests."""
         # Extract tenant ID from header if available
-        tenant_id = request.headers.get("X-API-Key", "anonymous")
-        if tenant_id in API_KEYS:
-            tenant_id = API_KEYS[tenant_id].get("tenant_id", tenant_id)
+        key_info = API_KEYS.get(request.headers.get("X-API-Key", ""), {})
+        tenant_id = key_info.get("tenant_id", "anonymous")
         
         with RequestTimer(
             tenant_id=tenant_id,
@@ -445,46 +435,31 @@ def create_app(mcp_server: Server) -> FastAPI:
         """
         tenant_id = tenant_info["tenant_id"]
 
-        # Native Basic authentication boundary (replaces the nginx sidecar)
         verify_basic_auth(request)
-        
+        message: dict = {}
         try:
             # Get JSON-RPC message
-            message = await request.json()
+            parsed_message = await request.json()
+            if not isinstance(parsed_message, dict):
+                return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+            message = parsed_message
             logger.info("mcp_message_received", tenant_id=tenant_id, method=message.get("method"))
             
             # Extract AWX config from headers (allows per-request credentials)
             awx_config = extract_awx_config_from_headers(request)
             
-            # Temporarily set environment variables for this request
-            import os
-            original_env = {}
-            for key, value in awx_config.items():
-                original_env[key] = os.environ.get(key)
-                os.environ[key] = value
-            
+            context_token = request_awx_context.set((tenant_id, awx_config))
             try:
-                # Process MCP message through the server
-                # The mcp_server handles: initialize, tools/list, tools/call, resources/list, etc.
                 result = await process_mcp_message(mcp_server, message, tenant_id)
-                
-                # Record metrics
-                if message.get("method") ==  "tools/call":
-                    tool_name = message.get("params", {}).get("name")
-                    monitoring_service.record_tool_call(tenant_id, tool_name, success=True)
-                
-                return result
-                
             finally:
-                # Restore original environment
-                for key, original_value in original_env.items():
-                    if original_value is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = original_value
-                        
-        except Exception as e:
-            logger.error("mcp_error", error=str(e), tenant_id=tenant_id)
+                request_awx_context.reset(context_token)
+            if message.get("method") == "tools/call":
+                tool_name = message.get("params", {}).get("name")
+                monitoring_service.record_tool_call(tenant_id, tool_name, success=True)
+            return result
+
+        except Exception:
+            logger.error("mcp_error", tenant_id=tenant_id)
             if message.get("method") == "tools/call":
                 tool_name = message.get("params", {}).get("name")
                 monitoring_service.record_tool_call(tenant_id, tool_name, success=False)
@@ -497,7 +472,7 @@ def create_app(mcp_server: Server) -> FastAPI:
                     "id": message.get("id"),
                     "error": {
                         "code": -32603,
-                        "message": str(e),
+                        "message": "Internal error",
                     }
                 }
             )
@@ -513,6 +488,8 @@ def create_app(mcp_server: Server) -> FastAPI:
         """
         tenant_id = tenant_info["tenant_id"]
         
+        verify_basic_auth(request)
+
         async def event_stream() -> AsyncIterator[str]:
             """Generate SSE events."""
             # Send initial connection event
@@ -546,7 +523,7 @@ def create_app(mcp_server: Server) -> FastAPI:
             headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, X-API-Key, X-AWX-Base-URL, X-AWX-Token, X-AWX-Platform, X-AWX-Username, X-AWX-Password, X-AWX-Verify-SSL, X-AWX-Auth-Type",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, X-API-Key, X-AWX-Base-URL, X-AWX-Token, X-AWX-Platform, X-AWX-Username, X-AWX-Password, X-AWX-Verify-SSL, X-AWX-Auth-Type",
             }
         )
 
@@ -597,9 +574,9 @@ def create_app(mcp_server: Server) -> FastAPI:
     # Helper function to get AWX client
     async def get_client(tenant_id: str):
         """Get AWX client for tenant."""
-        from awx_mcp_server.storage import ConfigManager, CredentialStore
         from awx_mcp_server.clients import CompositeAWXClient
         from awx_mcp_server.domain import CredentialType
+        from awx_mcp_server.storage import ConfigManager, CredentialStore
         
         config_manager = ConfigManager(tenant_id=tenant_id)
         credential_store = CredentialStore(tenant_id=tenant_id)
@@ -721,13 +698,14 @@ def create_app(mcp_server: Server) -> FastAPI:
         """List jobs (optionally filtered by resource type or across all unified job types)."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        jobs = await client.list_jobs(
-            status=status,
-            page=page,
-            page_size=page_size,
-            resource_type=resource_type,
-            all_types=all_types,
-        )
+        async with client:
+            jobs = await client.list_jobs(
+                status=status,
+                page=page,
+                page_size=page_size,
+                resource_type=resource_type,
+                all_types=all_types,
+            )
         
         return {
             "jobs": [
@@ -753,7 +731,8 @@ def create_app(mcp_server: Server) -> FastAPI:
         """Get unified job details (auto-resolved resource type)."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        job = await client.get_job(job_id, resource_type=resource_type)
+        async with client:
+            job = await client.get_job(job_id, resource_type=resource_type)
         
         return {
             "job": {
@@ -811,9 +790,10 @@ def create_app(mcp_server: Server) -> FastAPI:
         """Get job output for any supported unified job resource."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        output = await client.get_job_stdout(
-            job_id, tail_lines=tail_lines, resource_type=resource_type
-        )
+        async with client:
+            output = await client.get_job_stdout(
+                job_id, tail_lines=tail_lines, resource_type=resource_type
+            )
         
         return {"job_id": job_id, "output": output}
 
@@ -829,13 +809,14 @@ def create_app(mcp_server: Server) -> FastAPI:
         """Get job events for any supported unified job resource."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        events = await client.get_job_events(
-            job_id,
-            failed_only=failed_only,
-            page=page,
-            page_size=page_size,
-            resource_type=resource_type,
-        )
+        async with client:
+            events = await client.get_job_events(
+                job_id,
+                failed_only=failed_only,
+                page=page,
+                page_size=page_size,
+                resource_type=resource_type,
+            )
         
         return {
             "events": [
@@ -844,10 +825,12 @@ def create_app(mcp_server: Server) -> FastAPI:
                     "task": e.task,
                     "role": e.role,
                     "failed": e.failed,
+                    "job_id": e.job_id,
                     "stdout": e.stdout
                 }
                 for e in events
-            ]
+            ],
+            "warnings": getattr(events, "warnings", []),
         }
 
     # Projects
@@ -912,6 +895,7 @@ def create_app(mcp_server: Server) -> FastAPI:
         """Handle HTTP exceptions."""
         return JSONResponse(
             status_code=exc.status_code,
+            headers=exc.headers,
             content={
                 "error": exc.detail,
                 "status_code": exc.status_code,

@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit all-types listing mode (`all_types=true`) through the unified jobs
   endpoint.
 - Resource-specific stdout and events endpoints (workflow jobs have no
-  stdout endpoint and use `workflow_events`).
+  stdout endpoint and use nodes and child events; system jobs expose inline stdout).
 - Workflow diagnostics through workflow nodes and failed child jobs with
   bounded traversal.
 - Evidence-based failure classification for SCM synchronization
@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unit test suite using mocked API responses (`tests/unit/`).
 
 ### Fixed
+- Unified discovery uses the filtered collection, validates the exact match,
+  and reports missing jobs and unsupported resource types without guessing.
+- Never replay a write after an ambiguous failure. Project sync polling timeout
+  reports the update ID so its status can be checked separately.
+- Workflow diagnostics retain available evidence and report partial results.
+- Inbound Basic authentication fails closed when configured incorrectly; HTTP
+  requests no longer modify process-wide AWX credentials.
 - Project update polling with `wait=True` now returns the actual final status
   (merged with the launch response for backward compatibility).
 - Permanent HTTP errors (401/403/404) are no longer retried; authentication
