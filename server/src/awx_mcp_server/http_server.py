@@ -91,6 +91,62 @@ def verify_api_key_optional(x_api_key: Optional[str] = Header(None)) -> dict[str
     }
 
 
+def verify_basic_auth(request: Request) -> None:
+    """Verify native HTTP Basic authentication for the /mcp endpoint.
+
+    Enabled when MCP_BASIC_USERNAME and MCP_BASIC_PASSWORD are configured
+    (or MCP_BASIC_AUTH is a JSON mapping of users).  Used as an alternative to
+    a reverse proxy Basic auth layer (e.g. nginx htpasswd).  When disabled,
+    the endpoint keeps its existing behavior.
+    """
+    import base64
+    import hmac
+    import json
+    import os
+
+    username = os.getenv("MCP_BASIC_USERNAME")
+    password = os.getenv("MCP_BASIC_PASSWORD")
+    raw_users = os.getenv("MCP_BASIC_AUTH")
+    if not (username and password) and not raw_users:
+        return
+
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("basic "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
+        )
+    try:
+        decoded = base64.b64decode(header.split(" ", 1)[1].strip()).decode("utf-8")
+        supplied_user, supplied_password = decoded.split(":", 1)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
+        ) from None
+
+    users: dict[str, str] = {}
+    if username and password:
+        users[username] = password
+    if raw_users:
+        try:
+            parsed = json.loads(raw_users)
+            if isinstance(parsed, dict):
+                users.update({str(k): str(v) for k, v in parsed.items()})
+        except json.JSONDecodeError:
+            pass
+
+    expected = users.get(supplied_user)
+    if expected is None or not hmac.compare_digest(supplied_password, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": 'Basic realm="AWX-MCP"'},
+        )
+
+
 def extract_awx_config_from_headers(request: Request) -> dict[str, str]:
     """
     Extract AWX configuration from HTTP headers.
@@ -111,7 +167,9 @@ def extract_awx_config_from_headers(request: Request) -> dict[str, str]:
         config["AWX_PLATFORM"] = headers["X-AWX-Platform"]
     if "X-AWX-Verify-SSL" in headers:
         config["AWX_VERIFY_SSL"] = headers["X-AWX-Verify-SSL"]
-    
+    if "X-AWX-Auth-Type" in headers:
+        config["AWX_AUTH_TYPE"] = headers["X-AWX-Auth-Type"]
+
     return config
 
 
@@ -386,6 +444,9 @@ def create_app(mcp_server: Server) -> FastAPI:
         AWX credentials can be passed via X-AWX-* headers.
         """
         tenant_id = tenant_info["tenant_id"]
+
+        # Native Basic authentication boundary (replaces the nginx sidecar)
+        verify_basic_auth(request)
         
         try:
             # Get JSON-RPC message
@@ -485,7 +546,7 @@ def create_app(mcp_server: Server) -> FastAPI:
             headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, X-API-Key, X-AWX-Base-URL, X-AWX-Token, X-AWX-Platform, X-AWX-Username, X-AWX-Password, X-AWX-Verify-SSL",
+                "Access-Control-Allow-Headers": "Content-Type, X-API-Key, X-AWX-Base-URL, X-AWX-Token, X-AWX-Platform, X-AWX-Username, X-AWX-Password, X-AWX-Verify-SSL, X-AWX-Auth-Type",
             }
         )
 
@@ -525,6 +586,8 @@ def create_app(mcp_server: Server) -> FastAPI:
             
             return result
             
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error("message_error", error=str(e), tenant_id=tenant_id)
             if tool_name:
@@ -651,12 +714,20 @@ def create_app(mcp_server: Server) -> FastAPI:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 10,
+        resource_type: Optional[str] = None,
+        all_types: bool = False,
         tenant_info: dict = Depends(verify_api_key)
     ):
-        """List jobs."""
+        """List jobs (optionally filtered by resource type or across all unified job types)."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        jobs = await client.list_jobs(status_filter=status, page=page, page_size=page_size)
+        jobs = await client.list_jobs(
+            status=status,
+            page=page,
+            page_size=page_size,
+            resource_type=resource_type,
+            all_types=all_types,
+        )
         
         return {
             "jobs": [
@@ -664,6 +735,7 @@ def create_app(mcp_server: Server) -> FastAPI:
                     "id": j.id,
                     "name": j.name,
                     "status": j.status,
+                    "resource_type": j.resource_type.value,
                     "started": str(j.started) if j.started else None,
                     "finished": str(j.finished) if j.finished else None,
                     "elapsed": j.elapsed
@@ -673,17 +745,24 @@ def create_app(mcp_server: Server) -> FastAPI:
         }
 
     @app.get("/api/v1/jobs/{job_id}")
-    async def get_job(job_id: int, tenant_info: dict = Depends(verify_api_key)):
-        """Get job details."""
+    async def get_job(
+        job_id: int,
+        resource_type: Optional[str] = None,
+        tenant_info: dict = Depends(verify_api_key)
+    ):
+        """Get unified job details (auto-resolved resource type)."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        job = await client.get_job(job_id)
+        job = await client.get_job(job_id, resource_type=resource_type)
         
         return {
             "job": {
                 "id": job.id,
                 "name": job.name,
                 "status": job.status,
+                "resource_type": job.resource_type.value,
+                "playbook": job.playbook,
+                "job_explanation": job.job_explanation,
                 "started": str(job.started) if job.started else None,
                 "finished": str(job.finished) if job.finished else None,
                 "elapsed": job.elapsed
@@ -723,11 +802,18 @@ def create_app(mcp_server: Server) -> FastAPI:
         return {"success": True, "message": f"Job {job_id} canceled"}
 
     @app.get("/api/v1/jobs/{job_id}/stdout")
-    async def get_job_stdout(job_id: int, tenant_info: dict = Depends(verify_api_key)):
-        """Get job output."""
+    async def get_job_stdout(
+        job_id: int,
+        resource_type: Optional[str] = None,
+        tail_lines: Optional[int] = None,
+        tenant_info: dict = Depends(verify_api_key)
+    ):
+        """Get job output for any supported unified job resource."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        output = await client.get_job_stdout(job_id)
+        output = await client.get_job_stdout(
+            job_id, tail_lines=tail_lines, resource_type=resource_type
+        )
         
         return {"job_id": job_id, "output": output}
 
@@ -736,12 +822,20 @@ def create_app(mcp_server: Server) -> FastAPI:
         job_id: int,
         page: int = 1,
         page_size: int = 50,
+        failed_only: bool = False,
+        resource_type: Optional[str] = None,
         tenant_info: dict = Depends(verify_api_key)
     ):
-        """Get job events."""
+        """Get job events for any supported unified job resource."""
         tenant_id = tenant_info["tenant_id"]
         client = await get_client(tenant_id)
-        events = await client.get_job_events(job_id, page, page_size)
+        events = await client.get_job_events(
+            job_id,
+            failed_only=failed_only,
+            page=page,
+            page_size=page_size,
+            resource_type=resource_type,
+        )
         
         return {
             "events": [
@@ -749,6 +843,7 @@ def create_app(mcp_server: Server) -> FastAPI:
                     "event": e.event,
                     "task": e.task,
                     "role": e.role,
+                    "failed": e.failed,
                     "stdout": e.stdout
                 }
                 for e in events
