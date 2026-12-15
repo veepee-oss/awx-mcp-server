@@ -37,20 +37,9 @@ service:
   port: 80
   targetPort: 8000
 
-ingress:
-  enabled: true
-  className: "nginx"
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-prod
-  hosts:
-    - host: awx-mcp.example.com
-      paths:
-        - path: /
-          pathType: Prefix
-  tls:
-    - secretName: awx-mcp-tls
-      hosts:
-        - awx-mcp.example.com
+# nginx ingress is no longer packaged or required: the server exposes its
+# HTTP/SSE API directly on the Service targetPort (8000). Serve it through
+# your existing ingress controller, LoadBalancer or reverse proxy if needed.
 
 resources:
   limits:
