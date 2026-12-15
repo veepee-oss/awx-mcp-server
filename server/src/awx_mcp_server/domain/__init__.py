@@ -26,10 +26,13 @@ from awx_mcp_server.domain.models import (
     Inventory,
     Job,
     JobEvent,
+    JobResourceType,
     JobStatus,
     JobTemplate,
     PlatformType,
     Project,
+    WorkflowChildFailure,
+    WorkflowNode,
 )
 
 __all__ = [
@@ -59,7 +62,10 @@ __all__ = [
     "Job",
     "JobEvent",
     "JobStatus",
+    "JobResourceType",
     "FailureAnalysis",
     "FailureCategory",
+    "WorkflowChildFailure",
+    "WorkflowNode",
     "AuditLog",
 ]
