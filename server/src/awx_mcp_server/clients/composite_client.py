@@ -5,7 +5,16 @@ from typing import Any, Optional
 from awx_mcp_server.clients.awxkit_client import AwxkitClient
 from awx_mcp_server.clients.base import AWXClient
 from awx_mcp_server.clients.rest_client import RestAWXClient
-from awx_mcp_server.domain import EnvironmentConfig, Inventory, Job, JobEvent, JobTemplate, Project
+from awx_mcp_server.domain import (
+    EnvironmentConfig,
+    Inventory,
+    Job,
+    JobEvent,
+    JobResourceType,
+    JobTemplate,
+    Project,
+    WorkflowNode,
+)
 
 
 class CompositeAWXClient(AWXClient):
@@ -130,14 +139,16 @@ class CompositeAWXClient(AWXClient):
                 pass
         return await self.rest_client.launch_job(template_id, extra_vars, limit, tags, skip_tags)
 
-    async def get_job(self, job_id: int) -> Job:
-        """Get job - prefer CLI."""
-        if self.prefer_cli:
+    async def get_job(
+        self, job_id: int, resource_type: Optional[JobResourceType | str] = None
+    ) -> Job:
+        """Get unified job - prefer CLI for regular jobs, REST otherwise."""
+        if self.prefer_cli and resource_type in (None, JobResourceType.JOB, "job"):
             try:
                 return await self.cli_client.get_job(job_id)
             except Exception:
                 pass
-        return await self.rest_client.get_job(job_id)
+        return await self.rest_client.get_job(job_id, resource_type=resource_type)
 
     async def list_jobs(
         self,
@@ -146,14 +157,30 @@ class CompositeAWXClient(AWXClient):
         job_template_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 25,
+        resource_type: Optional[JobResourceType | str] = None,
+        all_types: bool = False,
     ) -> list[Job]:
-        """List jobs - prefer CLI."""
-        if self.prefer_cli:
+        """List jobs - prefer CLI for the default playbook job listing."""
+        if (
+            self.prefer_cli
+            and resource_type is None
+            and not all_types
+            and job_template_id is None
+            and created_after is None
+        ):
             try:
                 return await self.cli_client.list_jobs(status, created_after, page, page_size)
             except Exception:
                 pass
-        return await self.rest_client.list_jobs(status, created_after, job_template_id, page, page_size)
+        return await self.rest_client.list_jobs(
+            status=status,
+            created_after=created_after,
+            job_template_id=job_template_id,
+            page=page,
+            page_size=page_size,
+            resource_type=resource_type,
+            all_types=all_types,
+        )
 
     async def cancel_job(self, job_id: int) -> dict[str, Any]:
         """Cancel job - prefer CLI."""
@@ -165,13 +192,30 @@ class CompositeAWXClient(AWXClient):
         return await self.rest_client.cancel_job(job_id)
 
     async def get_job_stdout(
-        self, job_id: int, format: str = "txt", tail_lines: Optional[int] = None
+        self,
+        job_id: int,
+        format: str = "txt",
+        tail_lines: Optional[int] = None,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> str:
         """Get job stdout - always use REST (CLI not well supported)."""
-        return await self.rest_client.get_job_stdout(job_id, format, tail_lines)
+        return await self.rest_client.get_job_stdout(
+            job_id, format, tail_lines, resource_type=resource_type
+        )
 
     async def get_job_events(
-        self, job_id: int, failed_only: bool = False, page: int = 1, page_size: int = 100
+        self,
+        job_id: int,
+        failed_only: bool = False,
+        page: int = 1,
+        page_size: int = 100,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> list[JobEvent]:
         """Get job events - always use REST (CLI not well supported)."""
-        return await self.rest_client.get_job_events(job_id, failed_only, page, page_size)
+        return await self.rest_client.get_job_events(
+            job_id, failed_only, page, page_size, resource_type=resource_type
+        )
+
+    async def get_job_workflow_nodes(self, workflow_job_id: int) -> list[WorkflowNode]:
+        """Get workflow nodes - always use REST."""
+        return await self.rest_client.get_workflow_nodes(workflow_job_id)

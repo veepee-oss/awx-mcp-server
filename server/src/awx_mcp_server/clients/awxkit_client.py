@@ -12,6 +12,7 @@ from awx_mcp_server.domain import (
     Inventory,
     Job,
     JobEvent,
+    JobResourceType,
     JobStatus,
     JobTemplate,
     Project,
@@ -248,28 +249,67 @@ class AwxkitClient(AWXClient):
         data = await self._run_cli(args)
         return self._parse_job(data if isinstance(data, dict) else {})
 
-    async def get_job(self, job_id: int) -> Job:
-        """Get job by ID."""
-        data = await self._run_cli(["jobs", "get", str(job_id)])
-        return self._parse_job(data if isinstance(data, dict) else {})
+    async def get_job(
+        self, job_id: int, resource_type: Optional[JobResourceType | str] = None
+    ) -> Job:
+        """Get unified job by ID.
+
+        awxkit exposes every unified job type; the CLI resource name is derived
+        from the explicit resource type mapping.
+        """
+        collection = self._cli_collection(resource_type)
+        data = await self._run_cli([collection, "get", str(job_id)])
+        resolved = resource_type if isinstance(resource_type, JobResourceType) else None
+        return self._parse_job(data if isinstance(data, dict) else {}, resource_type=resolved)
 
     async def list_jobs(
         self,
         status: Optional[str] = None,
         created_after: Optional[str] = None,
+        job_template_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 25,
+        resource_type: Optional[JobResourceType | str] = None,
+        all_types: bool = False,
     ) -> list[Job]:
-        """List jobs."""
-        args = ["jobs", "list", "--page", str(page), "--page-size", str(page_size)]
+        """List jobs (optionally for a specific resource type or unified)."""
+        collection = "unified_jobs" if all_types else self._cli_collection(resource_type)
+        args = [collection, "list", "--page", str(page), "--page-size", str(page_size)]
         
         if status:
             args.extend(["--status", status])
+        if all_types and resource_type is not None:
+            args.extend(["--type", str(resource_type)])
         
         data = await self._run_cli(args)
         results = data.get("results", []) if isinstance(data, dict) else data
         
-        return [self._parse_job(item) for item in results]
+        return [
+            self._parse_job(
+                item,
+                resource_type=resource_type if isinstance(resource_type, JobResourceType) else None,
+            )
+            for item in results
+        ]
+
+    @staticmethod
+    def _cli_collection(resource_type: Optional[JobResourceType | str]) -> str:
+        """Map a resource type to its awxkit CLI collection name."""
+        mapping = {
+            None: "jobs",
+            JobResourceType.JOB: "jobs",
+            JobResourceType.PROJECT_UPDATE: "project_updates",
+            JobResourceType.INVENTORY_UPDATE: "inventory_updates",
+            JobResourceType.WORKFLOW_JOB: "workflow_jobs",
+            JobResourceType.SYSTEM_JOB: "system_jobs",
+            JobResourceType.AD_HOC_COMMAND: "ad_hoc_commands",
+        }
+        if isinstance(resource_type, str):
+            try:
+                resource_type = JobResourceType(resource_type)
+            except ValueError:
+                return "jobs"
+        return mapping.get(resource_type, "jobs")
 
     async def cancel_job(self, job_id: int) -> dict[str, Any]:
         """Cancel running job."""
@@ -277,47 +317,61 @@ class AwxkitClient(AWXClient):
         return data if isinstance(data, dict) else {}
 
     async def get_job_stdout(
-        self, job_id: int, format: str = "txt", tail_lines: Optional[int] = None
+        self,
+        job_id: int,
+        format: str = "txt",
+        tail_lines: Optional[int] = None,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> str:
         """Get job stdout - not well supported by awxkit CLI, use REST."""
         raise NotImplementedError("Use REST client for stdout retrieval")
 
     async def get_job_events(
-        self, job_id: int, failed_only: bool = False, page: int = 1, page_size: int = 100
+        self,
+        job_id: int,
+        failed_only: bool = False,
+        page: int = 1,
+        page_size: int = 100,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> list[JobEvent]:
         """Get job events - not well supported by awxkit CLI, use REST."""
         raise NotImplementedError("Use REST client for job events")
 
-    def _parse_job(self, data: dict[str, Any]) -> Job:
+    def _parse_job(
+        self, data: dict[str, Any], resource_type: Optional[JobResourceType] = None
+    ) -> Job:
         """Parse job from CLI output."""
         from datetime import datetime
         
-        started = None
-        finished = None
-        
-        if data.get("started"):
+        def _parse_dt(value: Any) -> Any:
+            if not value or not isinstance(value, str):
+                return None
             try:
-                started = datetime.fromisoformat(data["started"].replace("Z", "+00:00"))
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
             except Exception:
-                pass
+                return None
         
-        if data.get("finished"):
-            try:
-                finished = datetime.fromisoformat(data["finished"].replace("Z", "+00:00"))
-            except Exception:
-                pass
+        extra_vars = data.get("extra_vars", {})
+        if not isinstance(extra_vars, dict):
+            extra_vars = {}
         
         return Job(
             id=data["id"],
-            name=data["name"],
-            status=JobStatus(data["status"]),
+            name=data.get("name", ""),
+            status=JobStatus(data.get("status", "pending")),
             job_template=data.get("job_template"),
             inventory=data.get("inventory"),
             project=data.get("project"),
-            playbook=data.get("playbook", ""),
-            extra_vars=data.get("extra_vars", {}),
-            started=started,
-            finished=finished,
+            playbook=data.get("playbook", "") or "",
+            extra_vars=extra_vars,
+            started=_parse_dt(data.get("started")),
+            finished=_parse_dt(data.get("finished")),
             elapsed=data.get("elapsed"),
-            artifacts=data.get("artifacts", {}),
+            artifacts=data.get("artifacts", {}) or {},
+            resource_type=resource_type or JobResourceType.JOB,
+            unified_job_type=data.get("type"),
+            description=data.get("description"),
+            created=_parse_dt(data.get("created")),
+            failed=data.get("failed"),
+            job_explanation=data.get("job_explanation"),
         )

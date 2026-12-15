@@ -3,7 +3,15 @@
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 
-from awx_mcp_server.domain import Inventory, Job, JobEvent, JobTemplate, Project
+from awx_mcp_server.domain import (
+    Inventory,
+    Job,
+    JobEvent,
+    JobResourceType,
+    JobTemplate,
+    Project,
+    WorkflowNode,
+)
 
 
 class AWXClient(ABC):
@@ -68,8 +76,10 @@ class AWXClient(ABC):
         pass
 
     @abstractmethod
-    async def get_job(self, job_id: int) -> Job:
-        """Get job by ID."""
+    async def get_job(
+        self, job_id: int, resource_type: Optional[JobResourceType | str] = None
+    ) -> Job:
+        """Get unified job by ID (auto-resolved resource type by default)."""
         pass
 
     @abstractmethod
@@ -77,11 +87,18 @@ class AWXClient(ABC):
         self,
         status: Optional[str] = None,
         created_after: Optional[str] = None,
+        job_template_id: Optional[int] = None,
         page: int = 1,
         page_size: int = 25,
+        resource_type: Optional[JobResourceType | str] = None,
+        all_types: bool = False,
     ) -> list[Job]:
-        """List jobs."""
+        """List jobs, optionally filtered by resource type or all types."""
         pass
+    
+    async def get_job_workflow_nodes(self, workflow_job_id: int) -> list[WorkflowNode]:
+        """Get workflow nodes (optional, unsupported implementations return [])."""
+        return []
 
     @abstractmethod
     async def cancel_job(self, job_id: int) -> dict[str, Any]:
@@ -90,14 +107,23 @@ class AWXClient(ABC):
 
     @abstractmethod
     async def get_job_stdout(
-        self, job_id: int, format: str = "txt", tail_lines: Optional[int] = None
+        self,
+        job_id: int,
+        format: str = "txt",
+        tail_lines: Optional[int] = None,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> str:
         """Get job stdout."""
         pass
 
     @abstractmethod
     async def get_job_events(
-        self, job_id: int, failed_only: bool = False, page: int = 1, page_size: int = 100
+        self,
+        job_id: int,
+        failed_only: bool = False,
+        page: int = 1,
+        page_size: int = 100,
+        resource_type: Optional[JobResourceType | str] = None,
     ) -> list[JobEvent]:
         """Get job events."""
         pass
